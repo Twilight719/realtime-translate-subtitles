@@ -8,6 +8,11 @@ All notable changes to this project are documented here, following [Keep a Chang
 
 ## [v1.5.0] - 2026-12-24
 
+### Windows 启动修复 / Windows startup fix
+
+- 重新打包 CPU 和 CUDA 版，补齐 Qt Windows 插件，修复启动报错和闪退。已下载早期 v1.5.0 且无法启动的用户，请重新下载对应压缩包，退出程序后解压到原目录，保留配置与模型。
+  Both packages now include the required Qt Windows plugins. If the original v1.5.0 fails to start, download the matching ZIP again, close the app and extract it over the original installation. Your configuration and models are preserved.
+
 ### 实时字幕 / Live captions
 
 - **原文先显示，译文随后补齐。** 识别、快照翻译和定稿翻译独立运行。流式译文立即显示首字，合并高频刷新。网络持续拥堵时保留已识别的原文，可能跳过排队过久的翻译。

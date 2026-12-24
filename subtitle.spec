@@ -17,6 +17,15 @@ site_packages = sysconfig.get_paths()["purelib"]
 # cuda_nvrtc 不打：178 MB。2026-10-11 实测（隐藏 .venv 里的 nvidia/cuda_nvrtc 后
 #   跑 whisper small fp16 GPU 识别正常）确认不是运行时必需。
 binaries = []
+# PyInstaller 的 Qt 探测子进程可能崩溃后仅发出警告。显式收集 Windows
+# 平台、系统样式和图标插件，来源与 Qt 核心库保持一致。
+for plugin in ("platforms/qwindows.dll", "styles/qwindowsvistastyle.dll",
+               "imageformats/qico.dll", "imageformats/qjpeg.dll", "imageformats/qgif.dll"):
+    path = os.path.join(site_packages, "PyQt5", "Qt5", "plugins", plugin)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Missing required Qt plugin: {path}")
+    binaries.append((path, os.path.relpath(os.path.dirname(path), site_packages)))
+
 for d in glob.glob(os.path.join(site_packages, "nvidia", "*", "bin")):
     if "cudnn" in d.lower() or "nvrtc" in d.lower():
         continue

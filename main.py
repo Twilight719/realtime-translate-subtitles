@@ -1561,4 +1561,13 @@ Remove-Item -Force $MyInvocation.MyCommand.Path
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--smoke-test"]:
+        from app.release_check import run
+
+        try:
+            run(YAML(typ="safe").load(default_config_text()))
+        except Exception:
+            log.exception("Release smoke test failed")
+            sys.exit(1)
+        sys.exit(0)
     MainApp().run()

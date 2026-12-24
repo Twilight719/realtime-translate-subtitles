@@ -38,6 +38,7 @@ SIZE_LIMIT_CPU = 250 * 1024 * 1024
 SIZE_LIMIT_CUDA = 900 * 1024 * 1024
 
 EXE_NAME = TOP_DIR + ".exe"
+QT_WINDOWS = "_internal/PyQt5/Qt5/plugins/platforms/qwindows.dll"
 
 
 def human(n):
@@ -85,8 +86,9 @@ def zip_check(path, expect_top):
     tops = {n.split("/", 1)[0] for n in names}
     if tops != {expect_top}:
         return f"顶层目录异常: {sorted(tops)}"
-    if not any(n.endswith("/" + EXE_NAME) for n in names):
-        return f"找不到程序文件 {EXE_NAME}"
+    for rel in (EXE_NAME, QT_WINDOWS):
+        if f"{expect_top}/{rel}" not in names:
+            return f"找不到必要文件 {rel}"
     return None
 
 

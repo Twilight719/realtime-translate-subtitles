@@ -1062,13 +1062,14 @@ def _make_fake_dist(base):
     """造一个玩具 dist：含 exe、普通 dll 与 CUDA 运行库，外加用户数据（不应进包）。"""
     dist = os.path.join(base, "dist", "实时翻译字幕")
     os.makedirs(os.path.join(dist, "_internal", "nvidia", "cublas", "bin"))
-    os.makedirs(os.path.join(dist, "_internal", "PyQt5"))
+    os.makedirs(os.path.join(dist, "_internal", "PyQt5", "Qt5", "plugins", "platforms"))
     os.makedirs(os.path.join(dist, "models", "sensevoice"))
     files = {
         "实时翻译字幕.exe": b"MZ" + b"x" * 5000,
         "_internal/ctranslate2.dll": b"ct" * 2000,
         "_internal/cudnn64_9.dll": b"cd" * 500,
         "_internal/PyQt5/Qt5Core.dll": b"qt" * 900,
+        "_internal/PyQt5/Qt5/plugins/platforms/qwindows.dll": b"plugin",
         "_internal/nvidia/cublas/bin/cublasLt64_12.dll": b"cb" * 4000,
         "_internal/nvidia/cublas/bin/cublas64_12.dll": b"cb" * 1500,
         "config.yaml": b"whisper:\n  device: cuda\n",
@@ -1098,6 +1099,12 @@ def check_packaging():
         dist = _make_fake_dist(tmp)
         out = os.path.join(tmp, "out")
         os.makedirs(out, exist_ok=True)
+        pkg = _load_pkg_module()
+        broken = os.path.join(out, "missing-plugin.zip")
+        with zipfile.ZipFile(broken, "w") as z:
+            z.writestr(f"{pkg.TOP_DIR}/{pkg.EXE_NAME}", b"MZ")
+        if "qwindows.dll" not in (pkg.zip_check(broken, pkg.TOP_DIR) or ""):
+            fail("缺少 Windows 平台插件的压缩包应被拦截")
         proc = subprocess.run(
             [sys.executable, "-X", "utf8", os.path.join(ROOT, "tools", "package_release.py"),
              "--tag", "v9.9.9", "--dist", dist, "--out", out, "--commit", "abcdef0",
