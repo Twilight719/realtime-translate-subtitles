@@ -6,6 +6,7 @@
 
 import logging
 import os
+import threading
 
 from ..model_download import download_repo_with_progress, report_stage
 from ..paths import base_dir
@@ -48,6 +49,7 @@ class NllbTranslator(Translator):
         self.device = device
         self._translator = None
         self._sp = None
+        self._load_lock = threading.Lock()
 
     def _load(self):
         if self._translator is not None:
@@ -57,23 +59,39 @@ class NllbTranslator(Translator):
 
         model_dir = _ensure_model()
         report_stage("load", LABEL)
-        self._translator = ctranslate2.Translator(
+        translator = ctranslate2.Translator(
             model_dir, device=self.device,
             compute_type="int8" if self.device == "cpu" else "float16",
         )
         # sentencepiece 在中文路径下 LoadFromFile 会失败，改为读字节加载
         with open(os.path.join(model_dir, "sentencepiece.bpe.model"), "rb") as f:
             self._sp = sentencepiece.SentencePieceProcessor(model_proto=f.read())
+        self._translator = translator
         log.info("NLLB 离线翻译模型已加载")
         report_stage("ready", LABEL)
 
+    def warm_cached(self):
+        """仅当本地已有模型文件时预热，避免额外触发下载。"""
+        if os.path.isfile(os.path.join(MODEL_DIR, "model.bin")):
+            with self._load_lock:
+                self._load()
+
+    def release(self):
+        if self._load_lock.acquire(blocking=False):
+            try:
+                self._translator = self._sp = None
+            finally:
+                self._load_lock.release()
+
     def translate(self, text, src_lang, target="zh"):
-        self._load()
+        with self._load_lock:
+            self._load()
+            translator, sp = self._translator, self._sp
         src = WHISPER_TO_NLLB.get(src_lang or "", "eng_Latn")
         tgt = WHISPER_TO_NLLB.get(target, "zho_Hans")
-        tokens = [src] + self._sp.encode(text, out_type=str) + ["</s>"]
-        results = self._translator.translate_batch(
+        tokens = [src] + sp.encode(text, out_type=str) + ["</s>"]
+        results = translator.translate_batch(
             [tokens], target_prefix=[[tgt]], beam_size=2, max_decoding_length=256
         )
         # hypotheses[0][0] 是目标语言标记，需跳过
-        return self._sp.decode(results[0].hypotheses[0][1:]).strip()
+        return sp.decode(results[0].hypotheses[0][1:]).strip()

@@ -30,7 +30,7 @@ BASE_DIR = base_dir()  # 打包后为 exe 所在目录，开发时为项目根�
 CONFIG_PATH = os.path.join(BASE_DIR, "config.yaml")
 LOG_PATH = os.path.join(BASE_DIR, "app.log")
 
-# 实时快照间隔的自适应上限（秒）：识别+翻译一次要多久，快照间隔就至少拉多长
+# 实时快照间隔的自适应上限（秒）：识别一次要多久，快照间隔就至少拉多长
 # （规划 §2.2 c，下限是配置里的 vad.partial_interval_s）
 PARTIAL_INTERVAL_MAX_S = 2.0
 
@@ -46,6 +46,9 @@ class PipelineStats:
     MAX_SAMPLES = 300  # 单个窗口内最多留这么多样本（够算中位数，又不吃内存）
 
     def __init__(self):
+        self._lock = threading.Lock()
+        self._recent = {k: deque(maxlen=30) for k in ("asr", "preview", "final")}
+        self._drops = Counter()
         self._start = time.time()
         self._asr = deque(maxlen=self.MAX_SAMPLES)   # 识别耗时
         self._item = deque(maxlen=self.MAX_SAMPLES)  # 单条（识别+翻译）总耗时
@@ -53,16 +56,30 @@ class PipelineStats:
         self._interval = None                        # 当前快照间隔（自适应后的实际值）
 
     def record(self, asr_s=None, item_s=None):
-        if asr_s is not None:
-            self._asr.append(asr_s)
-        if item_s is not None:
-            self._item.append(item_s)
+        with self._lock:
+            if asr_s is not None:
+                self._asr.append(asr_s)
+                self._recent["asr"].append(asr_s)
+            if item_s is not None:
+                self._item.append(item_s)
 
     def record_drop(self, kind):
-        self._dropped[kind] += 1
+        with self._lock:
+            self._dropped[kind] += 1
+            self._drops[kind] += 1
+
+    def translated(self, partial, seconds):
+        with self._lock:
+            self._recent["preview" if partial else "final"].append(seconds)
+
+    def snapshot(self):
+        with self._lock:
+            return {k: round(1000 * self._median(v)) if v else None
+                    for k, v in self._recent.items()}, dict(self._drops)
 
     def set_interval(self, seconds):
-        self._interval = seconds
+        with self._lock:
+            self._interval = seconds
 
     @staticmethod
     def _median(values):
@@ -76,6 +93,10 @@ class PipelineStats:
 
     def take_due(self, translator):
         """到点且这一窗确实干过活时，返回一行摘要，否则返回 None。"""
+        with self._lock:
+            return self._take_due(translator)
+
+    def _take_due(self, translator):
         if time.time() - self._start < self.WINDOW_S:
             return None
         if not self._item and not self._dropped:
@@ -108,7 +129,7 @@ class PipelineStats:
 
 
 def partial_interval_for(elapsed, base):
-    """按上一次「识别+翻译」的实测耗时算下一次快照间隔（规划 §2.2 c）。
+    """按上一次识别的实测耗时算下一次快照间隔（规划 §2.2 c）。
 
     快的时候保持配置值（跟手性、首字延迟都不变），慢的时候拉到最多 2 秒——
     生成再多快照也只会被丢掉，白白占用识别算力。"""
@@ -166,7 +187,8 @@ from app.audio_capture import (AudioCapture, get_default_input, get_default_loop
 from app.hotkeys import HotkeyManager
 from app.i18n import set_language, tr
 import app.i18n_strings  # noqa: F401  注册中英文映射
-from app.live_caption import LiveCaptionState
+from app.caption_dispatch import CaptionDispatch
+from app.performance import HybridRecognizer, LanguageLock, model_options, FAST_LANGUAGES
 from app.subtitle_window import SubtitleWindow
 from app.transcriber import Transcriber
 from app.translator import build_chain
@@ -198,7 +220,7 @@ audio:
   device_name:             # null = 默认设备；也可填设置页“音频来源”里列出的设备名
 
 whisper:
-  engine: whisper          # whisper = 精准（可选 large-v3-turbo）；sensevoice = 极速（CPU 即可，约 30 倍实时速度，仅支持 中/英/日/韩/粤）
+  engine: whisper          # hybrid = 极速快照 + Whisper 定稿；whisper = 精准（可选 large-v3-turbo）；sensevoice = 极速（CPU 即可，约 30 倍实时速度，仅支持 中/英/日/韩/粤）
   model_size: small        # tiny / base / small / medium / large-v3-turbo（最准，首次需下载约 1.6GB）
   device: cuda             # cuda / cpu（CPU 精简版安装包不含 CUDA 运行库，选 cuda 会自动降级为 CPU）
   compute_type: float16    # cuda 用 float16 或 int8_float16（更快更省显存）；cpu 建议 int8
@@ -211,13 +233,21 @@ vad:
   min_silence_ms: 250        # 停顿多久判定一句结束（调小出字幕更快，太小会把长句切断）
   max_segment_s: 10        # 连续说话时每段最长秒数（强制切段）
   partial_interval_s: 0.8  # 说话过程中每隔多少秒出一次实时快照字幕
-                           # （调小更跟手；识别/翻译跟不上时会自动放慢，最多 2 秒）
+                           # （调小更跟手；识别跟不上时会自动放慢，最多 2 秒）
 
 language:
   source: auto             # 源语言：auto=自动检测；看单一语言视频可锁定 zh/en/ja/ko/ru，识别更快更准
   target: zh               # 目标语言：zh/en/ja/ko/ru
 
+performance:
+  adaptive: false          # 动态断句和快照频率
+  denoise: false           # 按背景频谱降噪
+  low_vram: false          # CUDA 优先 8 位，离线翻译用 CPU，停止时释放模型
+  language_lock: false     # 连续三句语种一致时锁定快照，整句重新检测
+  idle_minutes: 0          # 空闲卸载模型（0 关闭）
+
 translator:
+  strategy: custom         # custom / speed / quality / free
   order:                               # 排前面优先，失败自动回退下一个
                                       # 可选 youdao_web / mymemory / google_web / llm_api / nllb
                                       # google_web 需要能访问 Google 的网络
@@ -227,7 +257,7 @@ translator:
   nllb_device: cpu            # 本地 NLLB 默认 CPU，不占显存
   glossary: []                # 术语表（自定义词典）：每行一条“原文=译文”，如
                               #   - 原神=Genshin Impact
-                              # 只有“大模型 API”后端翻译时会遵守；有道/Google/MyMemory/NLLB 不支持。
+                              # “大模型 API”和 Index-Translate 支持术语表；有道/Google/MyMemory/NLLB 不支持。
                               # 词条原文还会作为识别提示词喂给 whisper（专名更准），留空则完全不影响
   llm_api:
     base_url: https://api.deepseek.com/v1
@@ -252,6 +282,7 @@ ocr:
   duration_ms: 8000        # 截图翻译弹窗停留毫秒数（0=不自动关闭，点击关闭）
   font_size: 15            # 弹窗字号
   bg_alpha: 235            # 弹窗背景不透明度（0~255）
+  mode: ocr                # ocr=本地 OCR；vision=B站看图直翻
 
 ui:
   font_size: 13            # 设置界面字体大小（10~22），改大后窗口可手动拉大
@@ -344,20 +375,23 @@ class Pipeline:
     """捕获 → VAD → 识别 → 翻译 的后台流水线，可整体启停。"""
 
     def __init__(self, cfg, on_subtitle):
-        self.cfg = cfg
+        self.cfg = copy.deepcopy(cfg)
         self.on_subtitle = on_subtitle
         self._transcriber = None
         self._translator = None
         self._cap = None
         self._threads = []
         self._stop = threading.Event()
-        # 模型加载完成时置位：由 VAD 线程自己丢弃加载期间累积的旧音频
-        self._vad_reset_pending = threading.Event()
         self._gen = 0  # 代数标记：旧线程发现代数变了立即退出，防止僵尸线程抢任务
         # 定稿段落：有序、容量小，满时丢弃最旧的（优先跟上当前语音，避免延迟越积越多）
         self._seg_q = queue.Queue(maxsize=3)
         # 实时快照：容量 1，永远只留最新一条（旧快照是同一段话的过期识别，处理它纯属浪费）
         self._partial_q = queue.Queue(maxsize=1)
+        self._audio_ready = threading.Condition()
+        self._captions = None
+        self._language = LanguageLock()
+        self._idle = False
+        self._translator_lock = threading.Lock()
         self._model_lock = threading.Lock()
         self._model_ready = threading.Event()
         self._model_error = None
@@ -370,35 +404,57 @@ class Pipeline:
         self._speech = False  # VAD 是否判定"正在说话"（设置页状态指示用，见 audio_status）
         self._stats = PipelineStats()  # 耗时/丢弃统计（每半分钟一条日志）
 
-    def _ensure_models(self):
+    def _ensure_models(self, gen):
         """首次启动时在后台线程加载模型，不卡 UI。"""
         with self._model_lock:
+            if gen != self._gen:
+                return
             if self._transcriber is None:
-                w = self.cfg["whisper"]
+                w = model_options(self.cfg)
                 if w.get("engine", "whisper") == "sensevoice":
                     from app.sensevoice_engine import SenseVoiceTranscriber
 
-                    self._transcriber = SenseVoiceTranscriber()
+                    model = SenseVoiceTranscriber()
                 else:
-                    self._transcriber = Transcriber(
+                    model = Transcriber(
                         model_size=w["model_size"],
                         device=w["device"],
                         compute_type=w["compute_type"],
                         beam_size=w.get("beam_size", 1),
                     )
-            if self._translator is None:
-                self._translator = build_chain(self.cfg["translator"])
-        self._model_ready.set()
+                if w.get("engine") == "hybrid":
+                    fast = None
+                    if self._source_lock() in FAST_LANGUAGES | {None}:
+                        try:
+                            from app.sensevoice_engine import SenseVoiceTranscriber
+
+                            fast = SenseVoiceTranscriber()
+                        except Exception:
+                            log.warning("SenseVoice 加载失败，保留 Whisper", exc_info=True)
+                    model = HybridRecognizer(model, fast)
+                if gen != self._gen:
+                    return
+                self._transcriber = model
+
+    def _new_captions(self):
+        return CaptionDispatch(self.cfg, self.get_translator, self.on_subtitle, self._stats)
+
+    def accepts(self, payload):
+        if "token" in payload:
+            return self._captions is not None and payload["token"] is self._captions.token
+        return payload.get("gen", self._gen) == self._gen
 
     def start(self):
         if self._cap is not None:
             return
         self._stop.clear()
-        self._vad_reset_pending.clear()
+        self._language = LanguageLock()
+        self._idle = False
         # 清空队列里的残留：上次停止时可能留有旧语音，混入会造成识别错乱
         self._drain_queues()
         self._stats = PipelineStats()  # 统计窗口从本次启动重新算起
-        threading.Thread(target=self._load_models_safe, daemon=True).start()
+        self._model_error = None
+        self._model_ready.clear()
         audio_cfg = self.cfg.get("audio") or {}
         source = audio_cfg.get("source", "loopback")
         self._cap = AudioCapture(device=pick_device(audio_cfg.get("device_name"), source))
@@ -420,6 +476,7 @@ class Pipeline:
             except Exception as e:
                 log.warning("读取默认音频设备失败: %s", e)
         v = self.cfg.get("vad", {})
+        perf = self.cfg.get("performance") or {}
         self._partial_base_s = v.get("partial_interval_s", 0.8)
         segmenter = VadSegmenter(
             on_segment=self._enqueue_segment,
@@ -430,10 +487,14 @@ class Pipeline:
             min_silence_ms=v.get("min_silence_ms", 250),
             max_segment_s=v.get("max_segment_s", 10),
             partial_interval_s=self._partial_base_s,
+            adaptive=perf.get("adaptive", False),
+            denoise=perf.get("denoise", False),
+            idle_save=bool(perf.get("idle_minutes")),
         )
         self._segmenter = segmenter
         self._gen += 1
         gen = self._gen
+        self._captions = self._new_captions()
         self._threads = [
             threading.Thread(target=self._vad_loop, args=(segmenter, gen), daemon=True),
             threading.Thread(target=self._worker_loop, args=(gen,), daemon=True),
@@ -445,20 +506,29 @@ class Pipeline:
         if self._cap is None:
             return
         self._stop.set()
+        self._gen += 1
+        if self._captions is not None:
+            self._captions.close()
+            self._captions = None
+        with self._audio_ready:
+            self._audio_ready.notify_all()
         self._cap.stop()
         self._cap = None
-        # 等工作线程真正退出（它们每 0.2s 轮询一次 _stop，很快）：
-        # 不能用往队列塞 None 的方式通知——残留的 None 会被下次 start 的新线程
-        # 立刻吃掉并退出，导致流水线无声坏死（历史上真实发生过的 bug）
         for t in self._threads:
-            t.join(timeout=2)
+            t.join(timeout=0.25)
         self._threads = []
-        self._speech = False  # 停了就别再显示"检测到人声"
+        self._speech = False
+        self._idle = False
+        perf = self.cfg.get("performance") or {}
+        if perf.get("low_vram") or perf.get("idle_minutes"):
+            self._transcriber = None
+            self._model_ready.clear()
+            self._release_local()
 
     def close(self):
         """程序退出前调用：停止流水线并释放翻译后端（连接池等）。"""
         self.stop()
-        with self._model_lock:
+        with self._translator_lock:
             translator = self._translator
             self._translator = None
         if translator is not None:
@@ -499,66 +569,110 @@ class Pipeline:
 
     def update_cfg(self, cfg, reload_transcriber=False, reload_translator=False):
         """应用新配置。模型改动在下次启动时重建；若正在运行且识别参数变了，自动重启。"""
-        self.cfg = cfg
+        prev = self.cfg
+        perf_changed = prev.get("performance", {}) != cfg.get("performance", {})
+        if perf_changed or (prev.get("whisper", {}).get("engine") == "hybrid"
+                            and prev.get("language") != cfg.get("language")):
+            reload_translator = True
+            reload_transcriber = True
+        restart = reload_transcriber and self.running
+        if restart:
+            self.stop()
+        self.cfg = copy.deepcopy(cfg)
         if reload_transcriber:
             self._transcriber = None
             self._model_ready.clear()
-            if self.running:
-                self.stop()
-                self.start()
+        reset = (reload_translator or prev.get("language") != self.cfg.get("language")
+                 or prev.get("subtitle", {}).get("display_mode") != self.cfg.get("subtitle", {}).get("display_mode"))
+        if reset:
+            self._language = LanguageLock()
+            if self._captions is not None:
+                self._captions.close()
         if reload_translator:
-            with self._model_lock:
-                old = self._translator
+            with self._translator_lock:
                 self._translator = None
-            threading.Thread(target=self._rebuild_translator, args=(old,), daemon=True).start()
+        if restart:
+            self.start()
+        elif reset and self.running:
+            self._captions = self._new_captions()
 
     def get_translator(self):
-        """获取翻译链（OCR 等不经过音频流水线的功能也用）。未构建时现场构建。"""
-        with self._model_lock:
+        """仅在需要翻译时构造。下载识别模型期间，截图也能独立工作。"""
+        with self._translator_lock:
             if self._translator is None:
-                self._translator = build_chain(self.cfg["translator"])
+                options = dict(self.cfg["translator"])
+                if (self.cfg.get("performance") or {}).get("low_vram"):
+                    options["nllb_device"] = "cpu"
+                self._translator = build_chain(options)
             return self._translator
 
-    def _rebuild_translator(self, old=None):
-        try:
-            translator = build_chain(self.cfg["translator"])
-            with self._model_lock:
-                self._translator = translator
-            log.info("翻译后端已重建: %s", self.cfg["translator"].get("order"))
-        except Exception as e:
-            log.exception("翻译后端重建失败: %s", e)
-            return
-        if old is not None:
-            # 旧链可能正被工作线程使用（在途请求）：延迟 10 秒再关，避免掐断正在进行的翻译
-            timer = threading.Timer(10.0, _close_quiet, args=(old,))
-            timer.daemon = True
-            timer.start()
+    def _release_local(self):
+        translator = self._translator
+        if translator is not None:
+            translator.release_local()
 
-    def _load_models_safe(self):
+    def performance_status(self):
+        latency, drops = self._stats.snapshot()
+        translator = self._translator
+        rows, saved = translator.metrics() if translator is not None else ([], 0)
+        segmenter = self._segmenter
+        return dict(latency=latency, drops=drops, rows=rows, saved=saved, idle=self._idle,
+                    lock=self._source_lock() or (self._language.locked if
+                        (self.cfg.get("performance") or {}).get("language_lock") else None),
+                    running=self.running,
+                    interval=segmenter.partial_frames * segmenter.FRAME_MS if segmenter else None,
+                    pause=segmenter.min_silence_frames * segmenter.FRAME_MS if segmenter else None)
+
+    def _load_models_safe(self, gen, waking=False):
         try:
-            self._ensure_models()
-            # 加载期间（首次要下载模型，可能几分钟）采集的音频已经过期：
-            # 让 VAD 线程丢弃已累积的缓冲，避免就绪后补翻几分钟前的旧语音
-            self._vad_reset_pending.set()
-            # 加载完成后告知用户（首次下载模型可能需要几分钟，之前没有任何就绪提示）
-            if self._cap is not None:
-                log.info("模型已就绪")
-                self.on_subtitle({"kind": "info", "zh": tr("模型已就绪，开始监听")})
-        except Exception as e:
-            self._model_error = e
-            self._model_ready.set()
+            self._ensure_models(gen)
+        except Exception as exc:
+            if gen == self._gen:
+                self._model_error = exc
+                self._model_ready.clear()
+                self.on_subtitle({"kind": "model_error", "gen": gen,
+                                  "zh": tr("模型加载失败：{err}。请检查网络后重新按热键重试").format(err=exc)})
+            return False
+        if gen != self._gen:
+            return False
+        self._model_error = None
+        self._model_ready.set()
+        if not waking and self._cap is not None:
+            self.on_subtitle({"kind": "info", "gen": gen, "zh": tr("模型已就绪，开始监听")})
+        return True
 
     def _enqueue_segment(self, segment):
-        # 段落定稿后，滞留的旧快照（同一段话的过期识别）已无意义，清掉
-        while True:
-            try:
+        with self._audio_ready:
+            if not self._partial_q.empty():
                 self._partial_q.get_nowait()
-            except queue.Empty:
-                break
-        self._put_latest(self._seg_q, (segment, False), "语音段落")
+            self._put_latest(self._seg_q, (segment, False), "语音段落")
+            self._audio_ready.notify()
 
     def _enqueue_partial(self, segment):
-        self._put_latest(self._partial_q, (segment, True), "实时快照")
+        with self._audio_ready:
+            self._put_latest(self._partial_q, (segment, True), "实时快照")
+            self._audio_ready.notify()
+
+    def _next_audio(self, gen):
+        # 两个队列共用唤醒条件，定稿无需等快照队列的轮询超时。
+        idle_s = (self.cfg.get("performance") or {}).get("idle_minutes", 0) * 60
+        while True:
+            with self._audio_ready:
+                ready = self._audio_ready.wait_for(
+                    lambda: gen != self._gen or self._stop.is_set()
+                    or not self._seg_q.empty() or not self._partial_q.empty(),
+                    timeout=idle_s if idle_s > 0 and not self._idle else None)
+                if gen != self._gen or self._stop.is_set():
+                    return None
+                if ready:
+                    pending = self._seg_q if not self._seg_q.empty() else self._partial_q
+                    return pending.get_nowait()
+            # 释放模型时不占用音频队列锁。VAD 保留工作，唤醒的第一段照常入队。
+            if not self._speech and gen == self._gen:
+                self._idle = True
+                self._transcriber = None
+                self._release_local()
+                self._language = LanguageLock()
 
     def _vad_loop(self, segmenter, gen):
         try:
@@ -573,11 +687,6 @@ class Pipeline:
         last_check = time.time()
         last_recover = 0.0
         while not self._stop.is_set() and self._gen == gen:
-            if self._vad_reset_pending.is_set():
-                # 模型刚加载完：丢弃加载期间累积的旧音频，只从新语音开始出字幕
-                # （由 VAD 线程自己复位，避免跨线程改 segmenter 状态）
-                self._vad_reset_pending.clear()
-                segmenter.reset()
             # 每 2 秒做一轮健康检查（捕获线程存活 / 设备是否失效 / 默认设备是否变化）
             if time.time() - last_check > 2:
                 last_check = time.time()
@@ -613,8 +722,8 @@ class Pipeline:
                 chunk = cap.queue.get(timeout=0.2)
             except queue.Empty:
                 continue
-            segmenter.feed(chunk)
-        segmenter.flush()
+            if gen == self._gen and self.models_ready:
+                segmenter.feed(chunk)
 
     def _on_vad_state(self, speaking):
         """VAD 状态回调（在 VAD 线程上跑）：只记一个标记，界面自己去读。
@@ -631,24 +740,15 @@ class Pipeline:
                 self._speech,
                 self.running)
 
-    def _fast_translate(self, text, lang):
-        """快照翻译：走"跟手优先"的那条路（见 FallbackTranslator.translate_fast）。
-
-        快照每 1~2 秒一次，所以按实测快慢另排一遍后端（有道 → 大模型 → MyMemory），
-        而不是照 config 里的整句优先级；大模型这一次不记上下文、超时也更短。"""
-        translator = self._translator
-        fn = getattr(translator, "translate_fast", None) or translator.translate
-        return fn(text, lang, self._target_lang())
-
-    def _adapt_partial_interval(self, elapsed):
-        """把实测耗时反馈给 VAD：识别/翻译慢时自动拉长快照间隔（规划 §2.2 c）。
-
-        否则会生成一堆处理不完、只会被丢掉的快照，白白占用识别算力。
-        每段语音的第一次快照不受影响（首字延迟优先），见 VadSegmenter.set_partial_interval。
-        """
+    def _adapt_partial_interval(self, elapsed, chars_per_s):
+        """慢网络由翻译队列自行合并，调节识别时只看语速、积压和识别耗时。"""
         seg = self._segmenter
         if seg is not None:
-            interval = partial_interval_for(elapsed, self._partial_base_s)
+            base = self._partial_base_s
+            if (self.cfg.get("performance") or {}).get("adaptive"):
+                backlog = not self._partial_q.empty() or not self._seg_q.empty()
+                base = seg.adapt_rate(base, chars_per_s, backlog)
+            interval = partial_interval_for(elapsed, base)
             seg.set_partial_interval(interval)
             self._stats.set_interval(interval)
 
@@ -693,97 +793,61 @@ class Pipeline:
         src = (self.cfg.get("language") or {}).get("source", "auto")
         return None if src == "auto" else src
 
-    def _target_lang(self):
-        return (self.cfg.get("language") or {}).get("target", "zh")
-
     def _worker_loop(self, gen):
         try:
             self._worker_loop_inner(gen)
         except Exception:
             # 线程意外死亡 = 流水线无声坏死（不出字幕且无日志），必须留下痕迹
             log.exception("识别工作线程意外退出！请把此日志反馈给开发者")
-            self.on_subtitle({"kind": "info", "zh": tr("内部错误：识别线程异常退出，请停止后重新开始")})
+            self.on_subtitle({"kind": "info", "gen": gen, "zh": tr("内部错误：识别线程异常退出，请停止后重新开始")})
         finally:
             log.info("识别工作线程已退出")
 
     def _worker_loop_inner(self, gen):
-        # 等待模型加载完成（首次启动需要下载模型，可能要几分钟）
-        self._model_ready.wait()
-        if self._model_error is not None:
-            self.on_subtitle({
-                "kind": "final", "src": "",
-                "zh": tr("模型加载失败：{err}。请检查网络后重新按热键重试").format(err=self._model_error),
-            })
+        # 在识别线程加载，失败即结束本轮；重试有独立的代数和就绪状态。
+        if not self._load_models_safe(gen):
             return
-        # 加载期间（首次要下载模型，可能几分钟）采集到的音频早已过期：
-        # 清掉积压，否则就绪瞬间会集中补翻几分钟前的旧语音
-        self._drain_queues()
-        live = LiveCaptionState(lambda t, lang: self._fast_translate(t, lang))
-        while not self._stop.is_set() and self._gen == gen:
+        while not self._stop.is_set() and gen == self._gen:
+            item = self._next_audio(gen)
+            if item is None:
+                return
+            if self._idle:
+                if not self._load_models_safe(gen, waking=True):
+                    return
+                self._idle = False
             summary = self._stats.take_due(self._translator)
             if summary:
                 log.info("%s", summary)
-            # 优先处理定稿段落（要挪入历史行）；没有定稿再取最新快照
-            try:
-                item = self._seg_q.get_nowait()
-            except queue.Empty:
-                try:
-                    item = self._partial_q.get(timeout=0.2)  # 超时轮询，保证 _stop 能即时生效
-                except queue.Empty:
-                    continue
             seg, is_partial = item
-            t0 = time.time()
+            captions = self._captions
+            t0 = time.monotonic()
             try:
-                tag = "实时快照" if is_partial else "语音片段"
-                # 快照每 0.8 秒就来一次，按 INFO 记会把滚动日志刷满，降到 DEBUG
-                log_fn = log.debug if is_partial else log.info
-                log_fn("%s %.1fs，开始识别", tag, len(seg) / 16000)
-                text, lang = self._transcriber.transcribe(
-                    seg, language=self._source_lock(),
-                    # 识别提示词 = 用户填的提示词 + 术语表原文词条（见 glossary.recognition_prompt）
-                    prompt=glossary.recognition_prompt(self.cfg),
-                )
-                asr_s = time.time() - t0
-                if not text:
-                    # 识别没出字（静音/音乐误触发）：只记识别耗时，别把它算进处理条数
-                    self._stats.record(asr_s=asr_s, item_s=asr_s)
+                with self._model_lock:
+                    if gen != self._gen:
+                        return
+                    perf = self.cfg.get("performance") or {}
+                    language = self._source_lock()
+                    if is_partial and perf.get("language_lock"):
+                        language = language or self._language.locked
+                    prompt = glossary.recognition_prompt(self.cfg)
+                    if isinstance(self._transcriber, HybridRecognizer):
+                        recent = self._language.last if self._language.fresh else None
+                        text, lang = self._transcriber.recognize(seg, language, prompt, is_partial, recent)
+                    else:
+                        text, lang = self._transcriber.transcribe(seg, language=language, prompt=prompt)
+                if gen != self._gen or captions is not self._captions or captions is None:
                     continue
-                self._stats.record(asr_s=asr_s)
+                elapsed = time.monotonic() - t0
+                self._stats.record(asr_s=elapsed, item_s=None if text else elapsed)
                 if is_partial:
-                    # 快照：走 LocalAgreement，定稿区稳定、尾部滚动
-                    payload = live.update(text, lang)
-                    self.on_subtitle(payload)
-                    log.debug("识别 [%s]（实时）: %s", lang, text)
-                    # 处理一次要多久，决定下一次快照隔多久（后端慢就别催）
-                    elapsed = time.time() - t0
-                    self._stats.record(item_s=elapsed)
-                    self._adapt_partial_interval(elapsed)
-                else:
-                    # 段落定稿：整句重译，挪入历史行
-                    live.reset()
-                    zh = None
-                    target = self._target_lang()
-                    try:
-                        llm_cfg = (self.cfg.get("translator") or {}).get("llm_api") or {}
-                        if llm_cfg.get("stream", True):
-                            # 流式：译文逐字上屏（仅支持流式的后端会逐段回调，其余一次返回）
-                            zh = self._translator.translate(
-                                text, lang, target,
-                                on_delta=lambda acc, t=text: self.on_subtitle(
-                                    {"kind": "stream", "src": t, "zh": acc}),
-                            )
-                        else:
-                            zh = self._translator.translate(text, lang, target)
-                    except Exception as e:
-                        log.warning("翻译整体失败，先显示原文: %s", e)
-                    self.on_subtitle({
-                        "kind": "final", "src": text,
-                        "zh": zh if zh else tr("…翻译服务暂时不可用…"),
-                    })
-                    self._stats.record(item_s=time.time() - t0)
-                    log.info("识别 [%s]: %s → %s", lang, text, zh)
-            except Exception as e:
-                log.exception("处理片段出错: %s", e)
+                    self._adapt_partial_interval(elapsed, len(text or "") * 16000 / max(1, len(seg)))
+                elif self._source_lock() is None:
+                    self._language.observe(lang if text else None)
+                # 空定稿也要结束本句，防止旧快照拼到下一句。
+                if text or not is_partial:
+                    captions.submit(text, lang, is_partial, t0)
+            except Exception:
+                log.exception("处理片段出错")
 
 
 class ToggleBridge(QObject):
@@ -828,6 +892,8 @@ class MainApp:
         self.settings_window = None
         # 本次会话的字幕历史（定稿句），设置页“字幕记录”可回看/导出
         self.history = deque(maxlen=5000)
+        self._pending_history = {}
+        self._display_token = None
 
         self.window = SubtitleWindow(self.cfg.get("subtitle", {}))
 
@@ -946,30 +1012,67 @@ class MainApp:
         self._emit_subtitle({"kind": "model_status", "text": text})
 
     def _on_subtitle(self, payload):
-        if payload.get("kind") == "model_status":
-            # 模型下载/加载进度：字幕条和设置页同时显示（首次使用最需要看见的一句话）
-            self.window.update_text("", payload["text"])
+        if not self.pipeline.accepts(payload):
+            return  # 停止或切换设置之前已经排进 Qt 的旧信号
+        kind = payload["kind"]
+        if kind == "model_status":
+            if self.pipeline.running and not self.pipeline.models_ready:
+                self.window.update_text("", payload["text"])
             if self.settings_window is not None:
                 self.settings_window.set_model_status(payload["text"])
-        elif payload.get("kind") == "info":
-            # 状态提示（如"模型已就绪"）：只上屏，不计入字幕统计
+            return
+        if kind in ("info", "model_error"):
+            if kind == "model_error":
+                self.pipeline.stop()
+                self.tray.set_running(False)
+                if self.settings_window is not None:
+                    self.settings_window.set_running(False)
+                    self.settings_window.set_model_status(payload["zh"])
             self.window.update_text("", payload["zh"])
-        elif payload.get("kind") == "stream":
-            # 流式翻译中间态：逐字刷新，定稿后再走 final
-            self.window.update_text(payload["src"], payload["zh"])
-        elif payload.get("kind") == "final":
+            return
+
+        if self._display_token is not payload["token"]:
+            self._display_token = payload["token"]
+            self._pending_history.clear()
+            self._visible_sentence = None
+            self._translated_seq = 0
+            self.window.reset_caption()
+        seq = payload["seq"]
+        if kind == "source":
+            self._visible_seq = seq
+            new_sentence = self._visible_sentence != payload["sentence"]
+            self._visible_sentence = payload["sentence"]
+            self.window.show_source(payload["src"], payload["partial"], new_sentence)
+            if payload["partial"]:
+                return
             self.subtitle_count += 1
-            self.history.append({
-                "time": time.strftime("%H:%M:%S"),
-                "src": payload["src"],
-                "zh": payload["zh"],
-            })
+            row = {"time": time.strftime("%H:%M:%S"), "src": payload["src"], "zh": ""}
+            self.history.append(row)
+            if payload["pending"]:
+                self._pending_history[seq] = row
             if self.settings_window is not None:
                 self.settings_window.set_subtitle_count(self.subtitle_count)
                 self.settings_window.refresh_history()
-            self.window.show_final(payload["src"], payload["zh"])
-        else:
-            self.window.show_live(payload)
+        elif kind in ("final", "skipped"):
+            row = self._pending_history.pop(seq, None)
+            if kind == "skipped":
+                return
+            if row is not None:
+                row["zh"] = payload["zh"]
+                if self.settings_window is not None:
+                    self.settings_window.refresh_history()
+            # 只显示译文时，后续原文已到达也可以显示按顺序返回的译文。
+            if seq == self._visible_seq or (seq > self._translated_seq and self.window.translation_only):
+                self._translated_seq = seq
+                self.window.show_final(payload["src"], payload["zh"])
+            elif payload["sentence"] == self._visible_sentence - 1:
+                self.window.show_previous(payload["zh"])
+        elif seq == self._visible_seq:
+            self._translated_seq = seq
+            if kind == "stream":
+                self.window.update_text(payload["src"], payload["zh"])
+            elif kind == "live":
+                self.window.show_live(payload)
 
     def _finish_drag(self):
         x, y = self.window.exit_drag_mode()
@@ -1017,7 +1120,9 @@ class MainApp:
 
         try:
             # 看图直翻模式：整图发给多模态模型，零 OCR 依赖；失败自动回退本地 OCR
-            if (self.cfg.get("ocr") or {}).get("mode", "ocr") == "vision":
+            ocr = self.cfg.get("ocr") or {}
+            source_only = ocr.get("display_mode") == "src"
+            if not source_only and ocr.get("mode", "ocr") == "vision":
                 try:
                     from app.ocr_tool import vision_translate_image
 
@@ -1062,11 +1167,11 @@ class MainApp:
             sep = "" if (det_lang or "") in ("zh", "ja") else " "
             src = clean_cjk_spacing(sep.join(lines))
             zh = None
-            if not re.search(r"[\w぀-ヿ一-鿿]", src, re.UNICODE):
+            if source_only or not re.search(r"[\w぀-ヿ一-鿿]", src, re.UNICODE):
                 # 纯符号/数字/噪点，没有可翻译的文字，直接显示原文
-                log.info("OCR [%s→%s]: %s（无有效文字，跳过翻译）",
+                log.info("OCR [%s→%s]: %s（跳过翻译）",
                          src_lang, det_lang or "未判定", src)
-                self.bridge.ocr_result.emit({"src": src, "zh": src, "anchor": rect,
+                self.bridge.ocr_result.emit({"src": src, "zh": "" if source_only else src, "anchor": rect,
                                              "notice": notice, "notice_once": notice_once})
                 return
             try:
@@ -1308,6 +1413,7 @@ Remove-Item -Force $MyInvocation.MyCommand.Path
 
     def clear_history(self):
         self.history.clear()
+        self._pending_history.clear()
         log.info("字幕记录已清空")
 
     def open_settings(self):
@@ -1317,6 +1423,7 @@ Remove-Item -Force $MyInvocation.MyCommand.Path
             self.settings_window = SettingsWindow(
                 self.cfg,
                 history_provider=self.get_history,
+                performance_provider=self.pipeline.performance_status,
                 status_provider=self.pipeline.audio_status,  # 音频电平 / VAD 状态指示
             )
             self.settings_window.request_toggle.connect(self.toggle)
@@ -1396,7 +1503,8 @@ Remove-Item -Force $MyInvocation.MyCommand.Path
             reload_transcriber=reload_transcriber,
             reload_translator=reload_translator,
         )
-        if audio_changed and self.pipeline.running and not reload_transcriber:
+        if (audio_changed and self.pipeline.running and not reload_transcriber
+                and cfg.get("performance", {}) == prev.get("performance", {})):
             # 音频来源切换（如 系统声音→麦克风）需要重启捕获；识别参数变化时 update_cfg 已重启过
             self.pipeline.stop()
             self.pipeline.start()

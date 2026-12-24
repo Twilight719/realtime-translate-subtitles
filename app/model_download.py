@@ -68,7 +68,9 @@ def report_stage(stage, label):
 
 # ---------------- 会话：把 huggingface_hub 的进度条折算成字节数 ----------------
 
-_current = None  # 当前下载会话（同时只会有一个：模型加载在主线程/单一工作线程里串行）
+# HuggingFace 的下载进度可能从内部线程回调。不同模型的下载会话不能交叉。
+_current = None
+_download_lock = threading.RLock()
 
 
 class _Session:
@@ -155,12 +157,14 @@ class _session_active:
 
     def __enter__(self):
         global _current
+        _download_lock.acquire()
         self.prev, _current = _current, self.session
         return self.session
 
     def __exit__(self, *exc):
         global _current
         _current = self.prev
+        _download_lock.release()
         return False
 
 
@@ -203,6 +207,16 @@ def ensure_whisper_model(model_size, label="识别模型"):
         return None
     if not hasattr(fw_utils, "disabled_tqdm"):
         return None
+    # 先检查已有快照，避免每次冷启动都等镜像返回仓库大小和版本。
+    try:
+        cached = fw_utils.download_model(model_size, local_files_only=True)
+        required = ("model.bin", "config.json", "tokenizer.json")
+        if (all(os.path.isfile(os.path.join(cached, file)) for file in required)
+                and any(os.path.isfile(os.path.join(cached, "vocabulary." + ext))
+                        for ext in ("txt", "json"))):
+            return cached
+    except Exception:
+        log.debug("未命中本地识别模型缓存，继续正常下载", exc_info=True)
     repo_id = fw_utils._MODELS.get(model_size, model_size)
     session = _Session(label, announce_total=_repo_total_bytes(repo_id))
     old_tqdm, fw_utils.disabled_tqdm = fw_utils.disabled_tqdm, ProgressTqdm

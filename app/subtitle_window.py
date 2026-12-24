@@ -74,7 +74,7 @@ class SubtitleWindow(QWidget):
         self._drag_pos = None
         self._font_size = cfg.get("font_size", 22)
         self._last_final_zh = ""
-        self._last_final_src = ""
+        self._stable_src = ""
         self._src_color = cfg.get("src_color", "#FFFFFF")
         self._zh_color = cfg.get("zh_color", "#FFE34D")
         self._display_mode = cfg.get("display_mode", "both")  # both / zh / src
@@ -134,8 +134,41 @@ class SubtitleWindow(QWidget):
         self.label_zh.setVisible(self._display_mode != "src")
         self.label_history.setVisible(self._display_mode != "src")
 
+    @property
+    def translation_only(self):
+        return self._display_mode == "zh"
+
+    def reset_caption(self):
+        self._last_final_zh = ""
+        for label in (self.label_src, self.label_zh, self.label_history):
+            label.clear()
+
+    def show_source(self, src, partial, new_sentence):
+        """双语先出原文，同句沿用预览译文，换句时上一句移到历史行。"""
+        if self._display_mode == "zh":
+            return  # 仅译文时保持上一条可读，避免空白闪烁
+        if new_sentence:
+            self._stable_src = ""
+            self.label_history.setText(escape(self._last_final_zh))
+            self.label_zh.clear()
+        if partial:
+            # 新快照先显示已确认的前缀，无需等本次翻译回来再恢复稳定样式。
+            stable = self._stable_src if src.startswith(self._stable_src) else ""
+            self.label_src.setText(_stable_tail_html(stable, src[len(stable):].strip(),
+                                                     self._src_color, _dim(self._src_color)))
+        else:
+            self.label_src.setText(f'<span style="color:{self._src_color};">{escape(src)}</span>')
+        self._present()
+
+    def show_previous(self, zh):
+        """迟到的上一句只更新历史行，不能盖住正在识别的新句。"""
+        self._last_final_zh = zh
+        self.label_history.setText(escape(zh))
+        self._present()
+
     def show_live(self, payload):
         """实时快照：定稿区稳定显示 + 尾部滚动修订。"""
+        self._stable_src = payload["src_stable"]
         self.label_src.setText(
             _stable_tail_html(
                 payload["src_stable"], payload["src_tail"],
@@ -166,6 +199,8 @@ class SubtitleWindow(QWidget):
         self.subtitle_ready.emit(src, zh or "")
 
     def _show_simple(self, src, zh):
+        if not src and self._display_mode == "src":
+            src = zh
         self.label_src.setText(f'<span style="color:{self._src_color};">{escape(src)}</span>')
         self.label_zh.setText(f'<span style="color:{self._zh_color};">{escape(zh)}</span>')
         self._present()

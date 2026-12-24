@@ -6,6 +6,31 @@ All notable changes to this project are documented here, following [Keep a Chang
 
 ---
 
+## [v1.5.0] - 2026-12-24
+
+### 实时字幕 / Live captions
+
+- **原文先显示，译文随后补齐。** 识别、快照翻译和定稿翻译独立运行。流式译文立即显示首字，合并高频刷新。网络持续拥堵时保留已识别的原文，可能跳过排队过久的翻译。
+  Recognition, previews and final translations run independently. Source text appears first. Streaming shows the first token immediately and batches later updates. Under sustained load, older translations may be skipped while recognized sentences stay in history.
+- **智能混合识别**可在「识别模型」中选择。支持的语种使用 SenseVoice 生成快照，由 Whisper 定稿。尚未确认语种、语言不支持或极速引擎不可用时改用 Whisper。首次可能需要下载两个模型。
+  Select Hybrid in Recognition to use SenseVoice previews and Whisper finals. Unknown or unsupported languages and fast-engine failures fall back to Whisper. Both models may need downloading.
+
+### 性能设置 / Performance settings
+
+- **四种翻译策略**可选自定义、极速、质量和免费。按语言组合、近期耗时、成功率和术语需求排序，免费模式排除大模型 API。相同的无上下文非流式请求会合并，已冷却的后端不再反复请求。
+  Choose Custom, Speed, Quality or Free. Adaptive routing considers language pairs, latency, reliability and glossary needs. Free excludes the LLM API. Matching stateless non-streaming requests share work and cooldowns are respected.
+- 新增**动态断句和快照间隔、游戏背景降噪、智能语言锁定、节省显存和空闲卸载模型**。默认关闭，原有配置可继续使用。降噪可能影响轻声对白，唤醒后第一句可能较慢。
+  Optional adaptive timing, background noise reduction, smart language lock, reduced VRAM use and idle unloading are off by default. Noise reduction can affect quiet voices. Waking may delay the first sentence.
+- **运行监控**显示识别和翻译耗时、请求复用、跳过次数及各后端表现。设置内容可滚动，方便小屏操作。
+  The performance panel shows recognition and translation times, reused requests, skipped items and backend statistics. Settings pages now scroll on smaller displays.
+
+### 修复 / Fixes
+
+- 修复模型加载失败后重试、切换语言时的上下文、过期字幕覆盖和重复翻译。仅原文模式跳过翻译，截图仅原文时使用本地 OCR。同步截图默认值和 Index-Translate 术语表说明。
+  Fixed model retries, language context changes, stale captions and redundant requests. Source-only mode skips translation and uses local OCR for source-only screenshots. Updated OCR defaults and Index-Translate glossary guidance.
+
+---
+
 ## [v1.4.3] - 2026-10-13
 
 ### 新增 / Added

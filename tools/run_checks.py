@@ -222,6 +222,21 @@ def check_translator():
     if e.calls != 2:
         fail("带上下文的后端不应走缓存")
 
+    failed = Fake("offline", RuntimeError("offline"))
+    chain = FallbackTranslator([failed])
+    for i in range(5):
+        try:
+            chain.translate(str(i), "en")
+        except RuntimeError:
+            pass
+        else:
+            fail("全链失败没有上报")
+    if failed.calls != 1:
+        fail("全链冷却时仍在请求")
+    chain._failed_at[failed] -= 61
+    failed.behavior = "恢复"
+    if chain.translate("retry", "en") != "恢复" or failed.calls != 2:
+        fail("冷却结束后没有恢复")
     record("翻译回退链（回退/冷却/空译文/缓存/close）", ok, "; ".join(detail))
 
 
@@ -261,6 +276,19 @@ def check_llm_context():
     if len(msgs0) != 2:
         fail(f"context_size=0 时消息应只有 system+user，实际 {len(msgs0)} 条")
 
+    from unittest.mock import Mock
+    from app.translator.index_api import IndexApiTranslator
+    for backend in (t, IndexApiTranslator()):
+        backend._session.post = Mock()
+        backend._session.post.return_value.json.return_value = {"choices": [{"message": {"content": "译文"}}]}
+        backend.translate("first", "en", "zh")
+        backend.translate_partial("preview", "ja", "zh")
+        backend.translate("second", "ja", "zh")
+        backend.translate("third", "ja", "en")
+        for call in backend._session.post.call_args_list[1:]:
+            if len(call.kwargs["json"]["messages"]) != 2:
+                fail("语言切换时首个请求发出了旧语言历史")
+        backend.close()
     record("大模型上下文（裁剪/语言切换清空/关闭上下文）", ok, "; ".join(detail))
 
 
@@ -633,14 +661,6 @@ def check_partial_backend():
         fail("整句翻译应该记上下文")
     if LlmApiTranslator.PARTIAL_TIMEOUT_S >= 8:
         fail("快照超时应明显短于整句的 8 秒")
-
-    # main.py 的快照路径要真接上
-    with open(os.path.join(ROOT, "main.py"), encoding="utf-8") as f:
-        main_src = f.read()
-    if "def _fast_translate" not in main_src:
-        fail("main.py 里没有 _fast_translate")
-    if "LiveCaptionState(lambda t, lang: self._fast_translate" not in main_src:
-        fail("快照状态机没接 _fast_translate（分级不会生效）")
 
     # 冷却阶梯：连续失败越等越久，成功即回到最短
     f = Fake("f", RuntimeError("boom"))
@@ -1504,6 +1524,7 @@ def check_model_download():
             fw_utils = None
         if fw_utils is not None:
             seen = {}
+            origin_total = md._repo_total_bytes
             origin_download = fw_utils.download_model
             origin_tqdm = fw_utils.disabled_tqdm
 
@@ -1513,6 +1534,7 @@ def check_model_download():
                 return model_dir
 
             try:
+                md._repo_total_bytes = lambda *a, **kw: 0  # 单测无需联网查询仓库大小
                 fw_utils.download_model = fake_download
                 got = md.ensure_whisper_model("small", "语音识别模型")
                 if got != model_dir:
@@ -1522,11 +1544,18 @@ def check_model_download():
                 if seen.get("arg") != "small":
                     fail(f"应把档位名原样交给 faster-whisper: {seen.get('arg')}")
 
-                # 目录不完整 → 交回原路径（不能让进度功能变成新的失败点）
+                # 完整的本地快照直接返回，无需查询镜像或再请求下载。
+                for name in ("config.json", "tokenizer.json", "vocabulary.txt"):
+                    with open(os.path.join(model_dir, name), "wb") as f:
+                        f.write(b"stub")
                 seen.clear()
+                from unittest.mock import Mock
+                md._repo_total_bytes = Mock(return_value=0)
                 got = md.ensure_whisper_model("small", "语音识别模型")
                 if got != model_dir:
                     fail("第二次应直接命中缓存目录")
+                if md._repo_total_bytes.called or seen.get("tqdm") != origin_tqdm:
+                    fail("命中模型缓存后不应访问镜像")
 
                 def broken(size_or_id, *a, **kw):
                     raise RuntimeError("模拟下载失败")
@@ -1541,6 +1570,7 @@ def check_model_download():
                 if seen:
                     fail("本地目录不该调用 faster-whisper 的下载")
             finally:
+                md._repo_total_bytes = origin_total
                 fw_utils.download_model = origin_download
                 fw_utils.disabled_tqdm = origin_tqdm
                 if fw_utils.disabled_tqdm is not origin_tqdm:
@@ -1676,10 +1706,10 @@ def check_glossary():
     if len(glossary.source_terms([f"很长的词条{i}" for i in range(80)])) > glossary.MAX_TERMS_CHARS:
         fail("识别提示词里的术语部分应截断")
 
-    # ---- 5. 界面：必须写清"仅大模型后端生效"，且保存时要落进配置 ----
+    # ---- 5. 界面：必须写清"两个支持术语表的后端"，且保存时要落进配置 ----
     src = open(os.path.join(ROOT, "app", "settings_window.py"), encoding="utf-8").read()
-    if "只对“大模型 API”后端生效" not in src:
-        fail("设置页缺少“仅大模型后端生效”的说明（用户会以为有道/Google 也吃词典）")
+    if "“大模型 API”和 Index-Translate 支持术语表" not in src:
+        fail("设置页缺少“两个支持术语表的后端”的说明（用户会以为有道/Google 也吃词典）")
     if 't["glossary"]' not in src:
         fail("设置页保存时没把术语表写回配置")
 
@@ -2085,6 +2115,7 @@ def check_ocr_lang():
 # ---------------- 13. GUI 回归（子进程） ----------------
 
 GUI_TESTS = [
+    ("性能面板与旧配置迁移", "tools/test_performance_ui.py", 60),
     ("热键重绑回归", "tools/test_hotkey_rebind.py", 120),
     ("字幕窗点击穿透", "tools/test_click_through.py", 60),
     ("截图冻结帧与裁剪", "tools/test_ocr_frozen.py", 60),
@@ -2114,6 +2145,18 @@ def check_gui():
             record(name, False, f"exit={proc.returncode} | " + " / ".join(tail + err))
 
 
+def check_async_captions():
+    import unittest
+    from tools import test_async_captions, test_performance
+
+    suite = unittest.defaultTestLoader.loadTestsFromModule(test_async_captions)
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(test_performance))
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    failures = result.failures + result.errors
+    record(f"异步字幕与性能（{result.testsRun} 例，跳过 {len(result.skipped)}）",
+           result.wasSuccessful(), "; ".join(str(test) for test, _ in failures))
+
+
 # ---------------- 入口 ----------------
 
 
@@ -2127,7 +2170,7 @@ def main():
     # 每项独立兜底：某一项自己抛异常（而不是 return fail）时，剩下的项照跑，
     # 一次性看全所有问题，而不是修一个跑一次
     for fn in (check_syntax, check_updater, check_translator, check_llm_context,
-               check_live_caption, check_snapshot_pacing, check_config_template,
+               check_live_caption, check_async_captions, check_snapshot_pacing, check_config_template,
                check_partial_backend, check_pipeline_stats, check_asr_repeat,
                check_flavor, check_packaging, check_download_channels,
                check_model_download, check_glossary, check_audio_level,

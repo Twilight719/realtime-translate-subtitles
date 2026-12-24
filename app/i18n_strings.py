@@ -8,6 +8,39 @@ f-string 模板用命名占位符（如 {hk}），英文模板同占位名、可
 from app.i18n import register
 
 MAP = {
+    "状态": "Status",
+    "成功率": "Success",
+    "平均耗时": "Mean time",
+    "翻译引擎": "Backend",
+    "智能混合 · SenseVoice 快照 + Whisper 定稿": "Hybrid · SenseVoice previews + Whisper finals",
+    "运行监控": "Live performance",
+    "最近 30 次的中位耗时，从识别开始计时。后端显示平均耗时和成功率，不主动测速。": "Median times for the last 30 items, starting at recognition. Backend averages and success rates use real requests only.",
+    "性能选项": "Performance options",
+    "自定义 · 保留原有顺序": "Custom · Keep current order",
+    "极速 · 优先响应速度": "Speed · Prefer faster responses",
+    "质量 · 优先大模型和术语表": "Quality · Prefer LLMs and glossary support",
+    "免费 · 排除大模型 API": "Free · Exclude the LLM API",
+    "翻译策略": "Translation strategy",
+    "动态断句和快照间隔": "Adaptive pauses and previews",
+    "根据句内停顿、语速和识别压力调整。": "Adjust timing to pauses, speech rate and recognition load.",
+    "游戏背景降噪": "Game noise suppression",
+    "抑制持续背景声和短促音效，较轻的人声也可能受影响。": "Reduces steady background sounds and short effects. Quiet voices may also be affected.",
+    "智能语言锁定": "Smart language lock",
+    "自动模式下连续三句语种相同时锁定快照，Whisper 整句仍重新检测。": "Auto mode locks previews after three matching sentences. Whisper checks the language again on every final.",
+    "节省显存": "Reduce VRAM use",
+    "CUDA 优先使用 8 位精度，NLLB 使用 CPU，停止监听后释放模型。": "Prefer 8-bit CUDA, run NLLB on CPU and release models when stopped.",
+    "关闭": "Off",
+    "空闲卸载模型（分钟）": "Unload after idle minutes",
+    "省电时保留人声检测，唤醒会增加首句等待。智能混合模式请在识别模型页选择，首次可能下载两个模型。": "Voice detection stays active. The first sentence after waking may take longer. Select Hybrid on the Recognition page to use two models. Both may need downloading.",
+    "省电待机": "Idle",
+    "监听中": "Listening",
+    "{state}   ·   锁定语种 {lang}   ·   跳过 {drops}   ·   复用 {saved}\n识别 {asr}    快照 {preview}    定稿 {final}\n快照间隔 {interval}    断句等待 {pause}": "{state}   ·   Language lock {lang}   ·   Skipped {drops}   ·   Reused {saved}\nRecognition {asr}    Preview {preview}    Final {final}\nPreview interval {interval}    Pause {pause}",
+    "冷却 {n} 秒": "Cooldown {n}s",
+    "可用": "Available",
+    "待使用": "Unused",
+    "还没有翻译请求": "No translation requests yet",
+    "请先在翻译服务中启用至少一个免费后端。": "Enable at least one free backend on the Translation page first.",
+    "性能": "Performance",
     # ---------- settings_window.py · 通用控件 ----------
     "切换 拖动条 / 精确数值输入": "Switch between slider / precise input",
     "请按下新热键…（Esc 取消）": "Press the new hotkey… (Esc to cancel)",
@@ -249,14 +282,14 @@ MAP = {
     "术语表（自定义词典）": "Glossary (Custom Dictionary)",
     "每行一条，用等号分隔原文与译文，如：\n原神=Genshin Impact\n元素爆发=Elemental Burst":
         "One entry per line, source=target, e.g.:\n原神=Genshin Impact\n元素爆发=Elemental Burst",
-    "只对“大模型 API”后端生效：有道 / Google / MyMemory / 本地 NLLB 用不了自定义词典。"
+    "“大模型 API”和 Index-Translate 支持术语表：有道 / Google / MyMemory / 本地 NLLB 用不了自定义词典。"
     "词条原文还会作为识别提示词（whisper 引擎有效），帮识别把专名拼对。":
-        "Only applies to the \"LLM API\" backend — Youdao / Google / MyMemory / local NLLB "
+        "Applies to \"LLM API\" and Index-Translate — Youdao / Google / MyMemory / local NLLB "
         "cannot use a custom dictionary. The source terms are also fed to recognition as a "
         "prompt (whisper engine only), helping it spell proper nouns correctly.",
-    "术语表：每行一条“原文=译文”，如“原神=Genshin Impact”。只对“大模型 API”后端生效（有道 / Google / MyMemory / 本地 NLLB 吃不了词典）；词条原文会同时作为识别提示词，帮 whisper 把专名拼对。":
+    "术语表：每行一条“原文=译文”，如“原神=Genshin Impact”。“大模型 API”和 Index-Translate 支持术语表（有道 / Google / MyMemory / 本地 NLLB 吃不了词典）；词条原文会同时作为识别提示词，帮 whisper 把专名拼对。":
         "Glossary: one entry per line, source=target, e.g. \"原神=Genshin Impact\". Only the "
-        "\"LLM API\" backend honours it (Youdao / Google / MyMemory / local NLLB cannot use a "
+        "\"LLM API\" and Index-Translate backends honour it (Youdao / Google / MyMemory / local NLLB cannot use a "
         "dictionary); the source terms are also used as a recognition prompt to help whisper "
         "spell proper nouns correctly.",
     "大模型 API（选择“大模型 API”后端时生效）":
@@ -291,10 +324,10 @@ MAP = {
     "Base URL / API Key / 模型名：选择“大模型 API”后端时生效，DeepSeek 官方地址为 https://api.deepseek.com/v1。":
         "Base URL / API Key / Model name: apply when the \"LLM API\" backend is selected; "
         "DeepSeek's official endpoint is https://api.deepseek.com/v1.",
-    "流式输出：开启后译文逐字上屏（像打字一样），不用等整句翻完；关闭则等整句翻完一次性显示。仅对“大模型 API”后端生效。":
+    "流式输出：开启后译文逐字上屏（像打字一样），不用等整句翻完；关闭则等整句翻完一次性显示。适用于“大模型 API”和 Index-Translate。":
         "Streaming output: when on, the translation appears word by word (like typing) "
         "without waiting for the full sentence; when off, the full sentence appears at once. "
-        "Only applies to the \"LLM API\" backend.",
+        "Applies to \"LLM API\" and Index-Translate.",
     "API Key 以明文保存在本地 config.yaml 中。翻译后端改动立即重建，无需重启监听。":
         "The API key is stored in plain text in the local config.yaml. Translation backend "
         "changes are rebuilt immediately — no need to restart listening.",

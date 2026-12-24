@@ -8,9 +8,7 @@ import html
 import logging
 import re
 
-import requests
-
-from .base import Translator, TranslationTextError
+from .base import HttpTranslator, TranslationTextError
 
 log = logging.getLogger("subtitle.translator.google")
 
@@ -34,13 +32,13 @@ _HEADERS = {
 }
 
 
-class GoogleWebTranslator(Translator):
+class GoogleWebTranslator(HttpTranslator):
     name = "google_web"
     partial_rank = 5  # 和有道一样快且免费（能不能用取决于网络）
 
     def __init__(self, timeout=8):
         self.timeout = timeout
-        self._session = requests.Session()
+        super().__init__()
 
     def translate(self, text, src_lang, target="zh"):
         if len(text) > MAX_CHARS:
@@ -64,6 +62,3 @@ class GoogleWebTranslator(Translator):
         if not result:
             raise RuntimeError("Google 返回空结果")
         return result
-
-    def close(self):
-        self._session.close()

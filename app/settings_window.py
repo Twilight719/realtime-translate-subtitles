@@ -29,6 +29,7 @@ from PyQt5.QtWidgets import (    QApplication,
     QProgressBar,
     QProgressDialog,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -321,14 +322,15 @@ class SettingsWindow(QMainWindow):
         "src_color": "#FFFFFF",
     }
 
-    def __init__(self, cfg, history_provider=None, status_provider=None):
+    def __init__(self, cfg, history_provider=None, status_provider=None, performance_provider=None):
         super().__init__()
         self.cfg = cfg
         self._history_provider = history_provider
         # status_provider() → (电平 0~1, 是否在说话, 是否在监听)，见 main.Pipeline.audio_status
         self._status_provider = status_provider
+        self._performance_provider = performance_provider
         self.setWindowTitle(tr("实时翻译字幕 · 设置 v{ver}").format(ver=__version__))
-        self.resize(760, 560)
+        self.resize(870, 720)
         self._ui_font = (cfg.get("ui") or {}).get("font_size", 13)
         self.setStyleSheet(build_qss(self._ui_font))
 
@@ -341,7 +343,7 @@ class SettingsWindow(QMainWindow):
         self.sidebar = QListWidget()
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setFixedWidth(150)
-        for name in ["主页", "字幕外观", "识别模型", "翻译服务", "字幕记录", "日志"]:
+        for name in ["主页", "字幕外观", "识别模型", "翻译服务", "字幕记录", "日志", "性能"]:
             self.sidebar.addItem(QListWidgetItem(tr(name)))
         layout.addWidget(self.sidebar)
 
@@ -357,6 +359,7 @@ class SettingsWindow(QMainWindow):
         self._build_translator_page()
         self._build_history_page()
         self._build_log_page()
+        self._build_performance_page()
 
         # 字幕外观控件改动 → 实时预览（不写配置，关闭窗口未保存则自动还原）
         self._live_dirty = False
@@ -380,6 +383,7 @@ class SettingsWindow(QMainWindow):
 
         layout.addWidget(right)
         self.sidebar.currentRowChanged.connect(self.pages.setCurrentIndex)
+        self.pages.currentChanged.connect(lambda _: self.refresh_history())
         self.sidebar.setCurrentRow(0)
         self.flavor_switch_ready.connect(self._on_flavor_switch_ready)
 
@@ -393,6 +397,14 @@ class SettingsWindow(QMainWindow):
         self._level_timer.timeout.connect(self._refresh_audio_status)
 
     # ---------- 主页 ----------
+    def _add_options_page(self, page):
+        # 长表单只滚动内容区，确保小屏和大字号下也能点到保存按钮。
+        scroll = QScrollArea()
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        self.pages.addWidget(scroll)
+
     def _build_home_page(self):
         page = QWidget()
         v = QVBoxLayout(page)
@@ -566,7 +578,7 @@ class SettingsWindow(QMainWindow):
         hint.setWordWrap(True)
         v.addWidget(hint)
         v.addStretch()
-        self.pages.addWidget(page)
+        self._add_options_page(page)
 
     # ---------- 音频来源 ----------
     def _refresh_audio_devices(self):
@@ -738,7 +750,7 @@ class SettingsWindow(QMainWindow):
             tr("位置：预设档位一键摆放到顶部/中央/底部，也可填坐标或手动拖动精确定位。"),
         ]))
         v.addStretch()
-        self.pages.addWidget(page)
+        self._add_options_page(page)
 
     def _on_drag_clicked(self):
         if not self._dragging:
@@ -866,6 +878,7 @@ class SettingsWindow(QMainWindow):
         self.combo_engine = QComboBox()
         self.combo_engine.addItem(tr("faster-whisper（精准，支持约 99 种语言）"), "whisper")
         self.combo_engine.addItem(tr("SenseVoice（极速·CPU 即可，仅 中/英/日/韩/粤）"), "sensevoice")
+        self.combo_engine.addItem(tr("智能混合 · SenseVoice 快照 + Whisper 定稿"), "hybrid")
         idx = self.combo_engine.findData(w.get("engine", "whisper"))
         self.combo_engine.setCurrentIndex(max(0, idx))
         f.addRow(tr("识别引擎"), self.combo_engine)
@@ -925,7 +938,7 @@ class SettingsWindow(QMainWindow):
             tr("识别为单遍模式：嘈杂音频（BGM/音效）不会反复重试，避免延迟累积。"),
         ]))
         v.addStretch()
-        self.pages.addWidget(page)
+        self._add_options_page(page)
 
     # ---------- 翻译服务 ----------
     def _build_translator_page(self):
@@ -975,7 +988,7 @@ class SettingsWindow(QMainWindow):
         self.edit_glossary.setMinimumHeight(80)
         gf.addWidget(self.edit_glossary)
         gl_hint = QLabel(tr(
-            "只对“大模型 API”后端生效：有道 / Google / MyMemory / 本地 NLLB 用不了自定义词典。"
+            "“大模型 API”和 Index-Translate 支持术语表：有道 / Google / MyMemory / 本地 NLLB 用不了自定义词典。"
             "词条原文还会作为识别提示词（whisper 引擎有效），帮识别把专名拼对。"))
         gl_hint.setObjectName("hint")
         gl_hint.setWordWrap(True)
@@ -1009,8 +1022,8 @@ class SettingsWindow(QMainWindow):
             tr("NLLB 本地模型：离线兜底，断网也能翻，质量一般、速度较慢。"),
             tr("NLLB 运行设备：cpu 不占显存（推荐，把显存留给识别和游戏）；cuda 更快但多占约 1GB 显存。"),
             tr("Base URL / API Key / 模型名：选择“大模型 API”后端时生效，DeepSeek 官方地址为 https://api.deepseek.com/v1。"),
-            tr("流式输出：开启后译文逐字上屏（像打字一样），不用等整句翻完；关闭则等整句翻完一次性显示。仅对“大模型 API”后端生效。"),
-            tr("术语表：每行一条“原文=译文”，如“原神=Genshin Impact”。只对“大模型 API”后端生效（有道 / Google / MyMemory / 本地 NLLB 吃不了词典）；词条原文会同时作为识别提示词，帮 whisper 把专名拼对。"),
+            tr("流式输出：开启后译文逐字上屏（像打字一样），不用等整句翻完；关闭则等整句翻完一次性显示。适用于“大模型 API”和 Index-Translate。"),
+            tr("术语表：每行一条“原文=译文”，如“原神=Genshin Impact”。“大模型 API”和 Index-Translate 支持术语表（有道 / Google / MyMemory / 本地 NLLB 吃不了词典）；词条原文会同时作为识别提示词，帮 whisper 把专名拼对。"),
         ]))
 
         hint = QLabel(tr("API Key 以明文保存在本地 config.yaml 中。翻译后端改动立即重建，无需重启监听。"))
@@ -1018,7 +1031,7 @@ class SettingsWindow(QMainWindow):
         hint.setWordWrap(True)
         v.addWidget(hint)
         v.addStretch()
-        self.pages.addWidget(page)
+        self._add_options_page(page)
 
     def _add_backend_item(self, name, checked):
         title, desc = BACKENDS.get(name, (name, ""))
@@ -1039,6 +1052,94 @@ class SettingsWindow(QMainWindow):
             self.order_list.setCurrentRow(new_row)
 
     # ---------- 字幕记录 ----------
+    def _build_performance_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        monitor = QGroupBox(tr("运行监控"))
+        top = QVBoxLayout(monitor)
+        self.perf_summary = QLabel()
+        self.perf_summary.setWordWrap(True)
+        self.perf_summary.setTextFormat(Qt.PlainText)
+        top.addWidget(self.perf_summary)
+        self.perf_rows = QLabel()
+        self.perf_rows.setTextFormat(Qt.RichText)
+        top.addWidget(self.perf_rows)
+        hint = QLabel(tr("最近 30 次的中位耗时，从识别开始计时。后端显示平均耗时和成功率，不主动测速。"))
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        top.addWidget(hint)
+        layout.addWidget(monitor)
+
+        options = QGroupBox(tr("性能选项"))
+        form = QFormLayout(options)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self.strategy = QComboBox()
+        for key, name in [("custom", tr("自定义 · 保留原有顺序")),
+                          ("speed", tr("极速 · 优先响应速度")),
+                          ("quality", tr("质量 · 优先大模型和术语表")),
+                          ("free", tr("免费 · 排除大模型 API"))]:
+            self.strategy.addItem(name, key)
+        self.strategy.setCurrentIndex(max(0, self.strategy.findData(self.cfg["translator"].get("strategy"))))
+        form.addRow(tr("翻译策略"), self.strategy)
+        settings = self.cfg.get("performance") or {}
+        self.perf_checks = {}
+        for key, name, help_text in [
+            ("adaptive", tr("动态断句和快照间隔"), tr("根据句内停顿、语速和识别压力调整。")),
+            ("denoise", tr("游戏背景降噪"), tr("抑制持续背景声和短促音效，较轻的人声也可能受影响。")),
+            ("language_lock", tr("智能语言锁定"), tr("自动模式下连续三句语种相同时锁定快照，Whisper 整句仍重新检测。")),
+            ("low_vram", tr("节省显存"), tr("CUDA 优先使用 8 位精度，NLLB 使用 CPU，停止监听后释放模型。"))]:
+            check = QCheckBox(name)
+            check.setChecked(bool(settings.get(key)))
+            self.perf_checks[key] = check
+            form.addRow(check)
+            note = QLabel(help_text)
+            note.setObjectName("hint")
+            note.setWordWrap(True)
+            form.addRow(note)
+        self.idle_minutes = QSpinBox()
+        self.idle_minutes.setRange(0, 120)
+        self.idle_minutes.setValue(int(settings.get("idle_minutes", 0)))
+        self.idle_minutes.setSpecialValueText(tr("关闭"))
+        form.addRow(tr("空闲卸载模型（分钟）"), self.idle_minutes)
+        detail = QLabel(tr("省电时保留人声检测，唤醒会增加首句等待。智能混合模式请在识别模型页选择，首次可能下载两个模型。"))
+        detail.setWordWrap(True)
+        detail.setObjectName("hint")
+        form.addRow(detail)
+        layout.addWidget(options)
+        layout.addStretch()
+        self._add_options_page(page)
+        self.perf_timer = QTimer(self)
+        self.perf_timer.setInterval(1000)
+        self.perf_timer.timeout.connect(self._refresh_performance)
+        self.pages.currentChanged.connect(self._refresh_performance)
+
+    def _refresh_performance(self, *_):
+        if not self.perf_summary.isVisible() or not self._performance_provider:
+            return
+        data = self._performance_provider()
+        status = tr("省电待机") if data["idle"] else (tr("监听中") if data["running"] else tr("未监听"))
+        latency = data["latency"]
+        def ms(value):
+            return "—" if value is None else f"{value} ms"
+
+        self.perf_summary.setText(tr(
+            "{state}   ·   锁定语种 {lang}   ·   跳过 {drops}   ·   复用 {saved}\n"
+            "识别 {asr}    快照 {preview}    定稿 {final}\n快照间隔 {interval}    断句等待 {pause}"
+        ).format(state=status, lang=data["lock"] or "—", drops=sum(data["drops"].values()),
+                 saved=data["saved"], interval=ms(data["interval"]), pause=ms(data["pause"]),
+                 **{k: ms(v) for k, v in latency.items()}))
+        rows = []
+        for item in data["rows"]:
+            name = BACKENDS[item["name"]][0].split("（")[0].split(" (")[0]
+            success = "—" if item["success"] is None else f'{item["success"]:.0%}'
+            state = tr("冷却 {n} 秒").format(n=int(item["cooldown"]) + 1) if item["cooldown"] else (
+                tr("可用") if item["samples"] else tr("待使用"))
+            rows.append(f'<tr><td>{name}</td><td>{ms(item["ms"])}</td><td>{success}</td><td>{state}</td></tr>')
+        header = "".join(f'<td><font color="#8ab4ff">{label}</font></td>' for label in
+                         (tr("翻译引擎"), tr("平均耗时"), tr("成功率"), tr("状态")))
+        self.perf_rows.setText('<table width="100%" cellpadding="2"><tr>' + header + '</tr>' + "".join(rows) + '</table>'
+                               if rows else tr("还没有翻译请求"))
+
     def _build_history_page(self):
         page = QWidget()
         v = QVBoxLayout(page)
@@ -1074,7 +1175,7 @@ class SettingsWindow(QMainWindow):
         """刷新字幕记录视图。窗口隐藏时跳过（避免每条字幕都重建文本）。"""
         if not hasattr(self, "history_view"):
             return
-        if not force and not self.isVisible():
+        if not force and not self.history_view.isVisible():
             return
         items = self._history_provider() if self._history_provider else []
         lines = []
@@ -1460,9 +1561,12 @@ class SettingsWindow(QMainWindow):
         if w.get("engine", "whisper") == "sensevoice":
             self.info_model.setText(tr("SenseVoice 极速 / cpu"))
         else:
-            self.info_model.setText(f"{w.get('model_size')} / {w.get('device')}")
+            prefix = "SenseVoice + " if w.get("engine") == "hybrid" else ""
+            self.info_model.setText(f"{prefix}{w.get('model_size')} / {w.get('device')}")
         order = self.cfg["translator"].get("order", [])
         names = [BACKENDS.get(n, (n, ""))[0].split("（")[0] for n in order]
+        if self.cfg["translator"].get("strategy") == "free":
+            names = [label for label, backend in zip(names, order) if backend != "llm_api"]
         self.info_backend.setText(" → ".join(names))
 
     def showEvent(self, event):
@@ -1474,11 +1578,14 @@ class SettingsWindow(QMainWindow):
             self._log_timer.start()
         self._refresh_audio_status()
         self._level_timer.start()
+        self.perf_timer.start()
+        self._refresh_performance()
         super().showEvent(event)
 
     def hideEvent(self, event):
         self._log_timer.stop()
         self._level_timer.stop()
+        self.perf_timer.stop()
         # 实时预览过但没点“保存并应用”→ 还原为已保存的外观
         if self._live_dirty:
             self._live_dirty = False
@@ -1531,6 +1638,12 @@ class SettingsWindow(QMainWindow):
 
     def _on_apply(self):
         cfg = self.cfg
+        if self.strategy.currentData() == "free" and not any(
+                self.order_list.item(i).checkState() == Qt.Checked
+                and self.order_list.item(i).data(Qt.UserRole) != "llm_api"
+                for i in range(self.order_list.count())):
+            QMessageBox.warning(self, tr("翻译策略"), tr("请先在翻译服务中启用至少一个免费后端。"))
+            return
         hk = self.btn_hotkey.hotkey()
         try:
             parse_hotkey(hk)
@@ -1610,7 +1723,11 @@ class SettingsWindow(QMainWindow):
         w["beam_size"] = self.spin_beam.value()
         w["prompt"] = self.edit_prompt.text().strip() or None
 
+        perf = cfg.setdefault("performance", {})
+        perf.update({key: check.isChecked() for key, check in self.perf_checks.items()})
+        perf["idle_minutes"] = self.idle_minutes.value()
         t = cfg["translator"]
+        t["strategy"] = self.strategy.currentData()
         t["order"] = [
             self.order_list.item(i).data(Qt.UserRole)
             for i in range(self.order_list.count())

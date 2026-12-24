@@ -1,14 +1,12 @@
 """MyMemory 免费翻译 API（无需 key），备用在线后端。
 
 直接自己用 requests 发请求（带超时），不再走 deep_translator：
-后者的请求层没有 timeout，网络卡住时会冻结唯一的识别工作线程。
+后者的请求层没有 timeout，网络卡住时会阻塞后续翻译。
 """
 
 import logging
 
-import requests
-
-from .base import Translator, TranslationTextError
+from .base import HttpTranslator, TranslationTextError
 
 log = logging.getLogger("subtitle.translator.mymemory")
 
@@ -23,12 +21,12 @@ MAX_CHARS = 500  # MyMemory 单次请求的字符上限
 _TEXT_ERRORS = ("INVALID LANGUAGE PAIR", "PLEASE SELECT TWO DISTINCT", "NO QUERY SPECIFIED")
 
 
-class MyMemoryTranslator(Translator):
+class MyMemoryTranslator(HttpTranslator):
     name = "mymemory"
 
     def __init__(self, timeout=10):
         self.timeout = timeout
-        self._session = requests.Session()
+        super().__init__()
 
     def translate(self, text, src_lang, target="zh"):
         # 超长文本先自己拦下来：既省一次必然失败的请求，也让回退链知道这是文本级错误
@@ -55,6 +53,3 @@ class MyMemoryTranslator(Translator):
         if not translated or status not in (200, "200"):
             raise RuntimeError("MyMemory 返回异常: status=%s body=%s" % (status, str(data)[:120]))
         return translated
-
-    def close(self):
-        self._session.close()

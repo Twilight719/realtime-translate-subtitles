@@ -6,9 +6,7 @@
 
 import json
 
-import requests
-
-from .base import Translator
+from .base import HttpTranslator
 from .glossary import rules_text
 
 # 统一语言码 → 提示词中的语言名
@@ -25,14 +23,13 @@ def _system_prompt(target, rules=""):
     )
 
 
-class LlmApiTranslator(Translator):
+class LlmApiTranslator(HttpTranslator):
     name = "llm_api"
     supports_stream = True  # 声明支持流式：FallbackTranslator 会传入 on_delta 回调
     # 快照链里排在有道之后：大模型每次几百毫秒，比 MyMemory 还快、质量好得多，
     # 但有道只要 0.08 秒且免费，所以还是让有道先扛，它被限流时再顶上来
     partial_rank = 10
-    # 快照用的超时：比整句短得多。快照卡住会挡住下一次识别（识别和翻译同一条线程），
-    # 宁可放弃这一次快照、退回 MyMemory，也不能让整条流水线跟着等
+    # 快照比定稿更容易过期，缩短超时。
     PARTIAL_TIMEOUT_S = 3.0
 
     def __init__(self, base_url, api_key, model, context_size=1, timeout=8, stream=True,
@@ -47,10 +44,18 @@ class LlmApiTranslator(Translator):
         self.context_sensitive = bool(context_size)
         self.timeout = timeout
         self.stream = stream
-        self._history = []  # [(原文, 译文), ...]
-        self._ctx_key = None  # 上一次翻译的语言组合，变化时清空上下文
-        # 复用长连接：免去每次请求的 TCP+TLS 握手，每次省 0.2~0.5 秒
-        self._session = requests.Session()
+        super().__init__()
+
+    @property
+    def _history(self):
+        return self._local.__dict__.setdefault("history", [])
+
+    def _select_context(self, src_lang, target):
+        # 先切换再构造请求。不同监听会话、OCR、快照各自隔离。
+        key = (src_lang or None, target)
+        if getattr(self._local, "key", None) != key:
+            self._history.clear()
+            self._local.key = key
 
     def _messages(self, text, target):
         messages = [{"role": "system", "content": _system_prompt(target, self.glossary_rules)}]
@@ -64,10 +69,7 @@ class LlmApiTranslator(Translator):
     def _record_context(self, text, result, src_lang, target):
         """记录本轮翻译并裁剪上下文。源/目标语言变化时先清空：
         旧语言的对话记录喂给模型会干扰新语言的译文。"""
-        ctx_key = (src_lang or None, target)
-        if self._ctx_key is not None and ctx_key != self._ctx_key:
-            self._history.clear()
-        self._ctx_key = ctx_key
+        self._select_context(src_lang, target)
         self._history.append((text, result))
         keep = max(0, int(self.context_size or 0))
         if keep:
@@ -77,12 +79,14 @@ class LlmApiTranslator(Translator):
 
     def translate(self, text, src_lang, target="zh", on_delta=None):
         """on_delta(累计译文) 不为 None 且开启 stream 时逐段上屏，否则一次性返回。"""
+        self._select_context(src_lang, target)
         result = self._request(text, target, on_delta, self.timeout)
         self._record_context(text, result, src_lang, target)
         return result
 
     def translate_partial(self, text, src_lang, target="zh"):
         """快照用：不记上下文、用更短的超时（见 PARTIAL_TIMEOUT_S 与 base.Translator）。"""
+        self._select_context(src_lang, target)
         return self._request(text, target, None, self.PARTIAL_TIMEOUT_S)
 
     def _request(self, text, target, on_delta, timeout):
@@ -100,8 +104,9 @@ class LlmApiTranslator(Translator):
                                       timeout=timeout, stream=True)
             try:
                 resp.raise_for_status()
+                resp.encoding = "utf-8"
                 acc = ""
-                for line in resp.iter_lines(decode_unicode=True):
+                for line in resp.iter_lines(chunk_size=1, decode_unicode=True):
                     if not line or not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -117,6 +122,3 @@ class LlmApiTranslator(Translator):
         resp = self._session.post(url, headers=headers, json=body, timeout=timeout)
         resp.raise_for_status()
         return resp.json()["choices"][0]["message"]["content"].strip()
-
-    def close(self):
-        self._session.close()

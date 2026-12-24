@@ -3,7 +3,10 @@
 import logging
 import threading
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
+from concurrent.futures import Future
+
+from .glossary import parse
 
 from .base import Translator, TranslationTextError
 from .google_web import GoogleWebTranslator
@@ -27,7 +30,10 @@ COOLDOWN_S = COOLDOWN_LADDER_S[-1]  # 冷却上限（单次失败的最长等待
 def build_chain(cfg):
     """按 config 中的顺序构建后端列表，排在前面的优先，失败自动回退下一个。"""
     backends = []
-    for name in cfg.get("order", ["youdao_web", "nllb", "mymemory"]):
+    strategy = cfg.get("strategy", "custom")
+    for name in dict.fromkeys(cfg.get("order", ["youdao_web", "nllb", "mymemory"])):
+        if strategy == "free" and name == "llm_api":
+            continue
         try:
             if name == "youdao_web":
                 backends.append(YoudaoWebTranslator())
@@ -52,7 +58,7 @@ def build_chain(cfg):
             log.warning("翻译后端 %s 初始化失败: %s", name, e)
     if not backends:
         raise RuntimeError("没有可用的翻译后端")
-    return FallbackTranslator(backends)
+    return FallbackTranslator(backends, strategy, cfg.get("glossary"))
 
 
 class FallbackTranslator(Translator):
@@ -62,8 +68,14 @@ class FallbackTranslator(Translator):
     # （短句、重复台词、滚动区回退），命中一次就省一次在线请求（规划 §2.2 a）
     CACHE_SIZE = 256
 
-    def __init__(self, backends):
-        self.backends = backends
+    def __init__(self, backends, strategy="custom", glossary=None):
+        self.strategy = strategy
+        self.backends = [b for b in backends if strategy != "free" or b.name != "llm_api"]
+        self._terms = tuple(src.casefold() for src, _ in parse(glossary))
+        self._recent = {b: deque(maxlen=30) for b in self.backends}
+        self._inflight = {}
+        self._saved = 0
+        self._health_lock = threading.Lock()
         self._failed_at = {}  # backend -> 上次失败时间戳
         self._fail_count = {}  # backend -> 连续失败次数（决定冷却阶梯长度）
         self._cache = OrderedDict()  # (文本, 源语言, 目标语言, 后端名) -> 译文（LRU）
@@ -78,17 +90,69 @@ class FallbackTranslator(Translator):
         return COOLDOWN_LADDER_S[min(n, len(COOLDOWN_LADDER_S)) - 1]
 
     def _cooling(self, backend, now):
-        return now - self._failed_at.get(backend, 0) < self._cooldown_s(backend)
+        with self._health_lock:
+            return backend in self._failed_at and now - self._failed_at[backend] < self._cooldown_s(backend)
 
     def _mark_failed(self, backend, now):
-        self._fail_count[backend] = self._fail_count.get(backend, 0) + 1
-        self._failed_at[backend] = now
-        return self._cooldown_s(backend)
+        with self._health_lock:
+            self._fail_count[backend] = self._fail_count.get(backend, 0) + 1
+            self._failed_at[backend] = now
+            return self._cooldown_s(backend)
 
-    def _mark_ok(self, backend):
-        """成功即清零：下一次偶发失败又从最短冷却重新开始。"""
-        self._fail_count.pop(backend, None)
-        self._failed_at.pop(backend, None)
+    def _mark_ok(self, backend, started=None):
+        with self._health_lock:
+            # 较旧的在途请求成功，不撤销另一线程刚触发的冷却。
+            if started is not None and self._failed_at.get(backend, 0) > started:
+                return
+            self._fail_count.pop(backend, None)
+            self._failed_at.pop(backend, None)
+
+    def _measure(self, backend, pair, elapsed, success):
+        with self._health_lock:
+            self._recent[backend].append((pair, elapsed, success, time.monotonic()))
+
+    def metrics(self):
+        with self._health_lock:
+            rows = []
+            for b, history in self._recent.items():
+                size = len(history)
+                remaining = self._failed_at.get(b, 0) + self._cooldown_s(b) - time.time()
+                rows.append(dict(name=b.name, samples=size, cooldown=max(0, remaining),
+                                 ms=round(1000 * sum(x[1] for x in history) / size) if size else None,
+                                 success=sum(x[2] for x in history) / size if size else None))
+        with self._cache_lock:
+            return rows, self._saved
+
+    def _rank(self, backends, text, pair, partial):
+        if self.strategy not in ("speed", "quality", "free"):
+            return backends
+        folded = text.casefold()
+        term = any(word in folded for word in self._terms)
+        # 仅根据实际请求学习，不发送探测文本。过期样本恢复初始权重。
+        now = time.monotonic()
+
+        def score(b):
+            rows = [r for r in self._recent[b] if now - r[3] < 180]
+            same = [r for r in rows if r[0] == pair]
+            rows = same or rows
+            latency = sum(r[1] for r in rows) / len(rows) if rows else 0.65
+            failure = sum(not r[2] for r in rows) / max(1, len(rows))
+            llm = b.name in ("llm_api", "index_api")
+            penalty = 0.0
+            if b.name == "youdao_web" and "zh" not in pair:
+                penalty += 2
+            if self.strategy == "quality":
+                penalty += {"llm_api": 0, "index_api": 0.15, "google_web": 1.2,
+                            "youdao_web": 1.3, "nllb": 1.5}.get(b.name, 1.6)
+                if term and llm:
+                    penalty -= 1
+                latency *= 0.35 if not partial else 0.65
+            elif not rows:
+                penalty += min(getattr(b, "partial_rank", 50), 50) / 100
+            return latency + 3 * failure + penalty
+
+        with self._health_lock:
+            return sorted(backends, key=score)
 
     def take_usage(self):
         """取走并清零"各后端成功翻译次数"（流水线日志用来回答"现在到底谁在翻"）。
@@ -102,6 +166,7 @@ class FallbackTranslator(Translator):
         with self._cache_lock:
             if key in self._cache:
                 self._cache.move_to_end(key)
+                self._saved += 1
                 return self._cache[key]
         return None
 
@@ -112,13 +177,22 @@ class FallbackTranslator(Translator):
             while len(self._cache) > self.CACHE_SIZE:
                 self._cache.popitem(last=False)
 
-    def translate(self, text, src_lang, target="zh", on_delta=None):
+    def release_local(self):
+        for backend in self.backends:
+            if isinstance(backend, NllbTranslator):
+                backend.release()
+
+    def warm_cached(self):
+        if self.backends and isinstance(self.backends[0], NllbTranslator):
+            self.backends[0].warm_cached()
+
+    def translate(self, text, src_lang, target="zh", on_delta=None, *, cancelled=None):
         """整句翻译（段落定稿用）：按配置顺序走完整后端链，质量优先。
 
         on_delta(累计译文) 非 None 时，支持流式的后端会逐段回调（观感更实时）。"""
-        return self._run(self.backends, text, src_lang, target, on_delta)
+        return self._run(self.backends, text, src_lang, target, on_delta, cancelled=cancelled)
 
-    def translate_fast(self, text, src_lang, target="zh"):
+    def translate_fast(self, text, src_lang, target="zh", *, cancelled=None):
         """实时快照用：按"跟手优先"重排后端，并且走 translate_partial。
 
         顺序 = 登记过 partial_rank 的后端按实测快慢排（有道 0.08 秒且免费 → Google →
@@ -128,15 +202,17 @@ class FallbackTranslator(Translator):
         全是慢后端时退回完整顺序，保证快照至少有译文。"""
         fast = sorted((b for b in self.backends if getattr(b, "partial_ok", True)),
                       key=lambda b: getattr(b, "partial_rank", 50))
-        return self._run(fast or self.backends, text, src_lang, target, None, partial=True)
+        return self._run(fast or self.backends, text, src_lang, target, None, partial=True,
+                         cancelled=cancelled)
 
-    def _run(self, backends, text, src_lang, target, on_delta, partial=False):
+    def _run(self, backends, text, src_lang, target, on_delta, partial=False, cancelled=None):
         """在给定的后端顺序上跑一遍回退链。"""
         if src_lang and src_lang == target:
             return text  # 源语言与目标语言相同，无需翻译
+        pair = (src_lang or "", target)
+        backends = self._rank(backends, text, pair, partial)
         now = time.time()
         last_err = None
-        tried_any = False
         # 缓存只在“首选后端（第一个没在冷却的）”上生效：同一句原文交给别的后端
         # 翻出来可能不一样，混着用会让重复出现的句子前后不一致
         first = next((b for b in backends if not self._cooling(b, now)), None)
@@ -148,42 +224,65 @@ class FallbackTranslator(Translator):
                 log.debug("翻译缓存命中（%s）: %s", first.name, text)
                 return hit
         for backend in backends:
-            if self._cooling(backend, now):
-                continue  # 冷却中，跳过
-            tried_any = True
+            if cancelled and cancelled():
+                return None
+            if self._cooling(backend, time.time()):
+                continue
+            # 同一无上下文后端的相同文本只发一次，失败也只统计一次。
+            # 不合并带上下文或流式请求，避免丢失增量回调和串用对话历史。
+            shared = (not getattr(backend, "context_sensitive", False)
+                      and not getattr(backend, "supports_stream", False))
+            key = (text, *pair, backend.name)
+            future = None
+            if shared:
+                with self._cache_lock:
+                    if backend is first and key in self._cache:
+                        self._saved += 1
+                        return self._cache[key]
+                    owner = key not in self._inflight
+                    if owner:
+                        self._inflight[key] = Future()
+                    future = self._inflight[key]
+                    if not owner:
+                        self._saved += 1
+                if not owner:
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        last_err = exc
+                        continue
+                    if on_delta:
+                        on_delta(result)
+                    return result
+            started = time.monotonic()
+            ok = False
             try:
                 result = self._call(backend, text, src_lang, target, on_delta, partial)
-                if result and str(result).strip():
-                    if backend is first and not getattr(backend, "context_sensitive", False):
-                        self._cache_put((text, src_lang or "", target, backend.name), result)
-                    self._mark_ok(backend)
-                    self._count_use(backend.name)
-                    return result
-                # 空结果不等于成功：继续下一个后端，否则字幕只会显示空白
-                log.info("翻译后端 %s 返回空结果，换下一个后端", backend.name)
-                last_err = RuntimeError("%s 返回空结果" % backend.name)
+                if not result or not str(result).strip():
+                    raise TranslationTextError("%s 返回空结果" % backend.name)
+                if backend is first and not getattr(backend, "context_sensitive", False):
+                    self._cache_put(key, result)
+                self._mark_ok(backend, now)
+                self._count_use(backend.name)
+                ok = True
+                if future:
+                    future.set_result(result)
+                return result
             except TranslationTextError as e:
-                # 文本级错误：该条文本它翻不了，换下一个后端，但不计入冷却
-                log.info("翻译后端 %s 无法处理该文本: %s", backend.name, e)
                 last_err = e
             except Exception as e:
                 cd = self._mark_failed(backend, time.time())
                 log.warning("翻译后端 %s 失败（冷却 %ds）: %s", backend.name, cd, e)
                 last_err = e
-        if not tried_any:
-            # 全部在冷却中：仍按顺序尝试一次，避免长时间无翻译
-            for backend in backends:
-                try:
-                    result = self._call(backend, text, src_lang, target, on_delta, partial)
-                    if result and str(result).strip():
-                        self._mark_ok(backend)
-                        self._count_use(backend.name)
-                        return result
-                    log.info("翻译后端 %s 返回空结果，换下一个后端", backend.name)
-                    last_err = RuntimeError("%s 返回空结果" % backend.name)
-                except Exception as e:
-                    self._mark_failed(backend, time.time())
-                    last_err = e
+            finally:
+                self._measure(backend, pair, time.monotonic() - started, ok)
+                if future:
+                    if not ok:
+                        future.set_exception(last_err or RuntimeError("翻译中断"))
+                    with self._cache_lock:
+                        self._inflight.pop(key, None)
+        if last_err is None:
+            raise RuntimeError("翻译后端均在冷却中")
         raise last_err
 
     def _count_use(self, name):

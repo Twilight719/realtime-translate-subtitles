@@ -9,6 +9,7 @@ from .llm_api import LlmApiTranslator
 
 class IndexApiTranslator(LlmApiTranslator):
     name = "index_api"
+    headers = {"User-Agent": "Index-Translate-Client/1.0"}
 
     def __init__(self, timeout=10, stream=True, glossary=None, context_size=1):
         super().__init__(
@@ -20,5 +21,3 @@ class IndexApiTranslator(LlmApiTranslator):
             stream=stream,
             glossary=glossary,
         )
-        # 官方 WAF 会拦截 python-requests 默认 UA（412），必须声明客户端 UA
-        self._session.headers["User-Agent"] = "Index-Translate-Client/1.0"

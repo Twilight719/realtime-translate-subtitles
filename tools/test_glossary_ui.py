@@ -2,7 +2,7 @@
 
 复现的坑：术语表在配置里是列表（每行一条“原文=译文”），在界面上是多行文本框，
 两边转换一旦对不上，用户填的词条就不生效，或者保存一次把注释/空行写乱。
-这里直接构造设置窗口走一遍 读 → 改 → 保存，并确认界面上写清了“仅大模型后端生效”。
+这里直接构造设置窗口走一遍 读 → 改 → 保存，并确认界面上写清了“大模型 API 和 Index-Translate 支持术语表”。
 """
 import os
 import sys
@@ -48,11 +48,11 @@ check("编辑框按行读入配置里的术语表",
       == ["原神=Genshin Impact", "  元素爆发=Elemental Burst  "],
       repr(win.edit_glossary.toPlainText()))
 
-# ---- 2. 界面必须写明只有大模型后端吃词典（否则用户以为有道/Google 也生效）----
+# ---- 2. 界面必须写明支持术语表的两个后端（否则用户以为有道/Google 也生效）----
 page = win.pages.widget(3)  # 翻译服务页
 labels = [lb.text() for lb in page.findChildren(QLabel)]
-check("翻译页写明了“仅大模型后端生效”",
-      any("只对“大模型 API”后端生效" in t for t in labels))
+check("翻译页写明了“大模型 API 和 Index-Translate 支持术语表”",
+      any("“大模型 API”和 Index-Translate 支持术语表" in t for t in labels))
 check("翻译页有术语表输入框", win.edit_glossary.parent() is not None)
 
 # ---- 3. 改 → 存：空行丢掉，注释与空格原样留给用户（解析时会被跳过）----

@@ -6,7 +6,7 @@ audio:
   device_name:             # null = 默认设备；也可填设置页“音频来源”里列出的设备名
 
 whisper:
-  engine: whisper          # whisper = 精准（可选 large-v3-turbo）；sensevoice = 极速（CPU 即可，约 30 倍实时速度，仅支持 中/英/日/韩/粤）
+  engine: whisper          # hybrid = 极速快照 + Whisper 定稿；whisper = 精准（可选 large-v3-turbo）；sensevoice = 极速（CPU 即可，约 30 倍实时速度，仅支持 中/英/日/韩/粤）
   model_size: small        # tiny / base / small / medium / large-v3-turbo（最准，首次需下载约 1.6GB）
   device: cuda             # cuda / cpu（CPU 精简版安装包不含 CUDA 运行库，选 cuda 会自动降级为 CPU）
   compute_type: float16    # cuda 用 float16 或 int8_float16（更快更省显存）；cpu 建议 int8
@@ -19,13 +19,21 @@ vad:
   min_silence_ms: 250        # 停顿多久判定一句结束（调小出字幕更快，太小会把长句切断）
   max_segment_s: 10        # 连续说话时每段最长秒数（强制切段）
   partial_interval_s: 0.8  # 说话过程中每隔多少秒出一次实时快照字幕
-                           # （调小更跟手；识别/翻译跟不上时会自动放慢，最多 2 秒）
+                           # （调小更跟手；识别跟不上时会自动放慢，最多 2 秒）
 
 language:
   source: auto             # 源语言：auto=自动检测；看单一语言视频可锁定 zh/en/ja/ko/ru，识别更快更准
   target: zh               # 目标语言：zh/en/ja/ko/ru
 
+performance:
+  adaptive: false          # 动态断句和快照频率
+  denoise: false           # 按背景频谱降噪
+  low_vram: false          # CUDA 优先 8 位，离线翻译用 CPU，停止时释放模型
+  language_lock: false     # 连续三句语种一致时锁定快照，整句重新检测
+  idle_minutes: 0          # 空闲卸载模型（0 关闭）
+
 translator:
+  strategy: custom         # custom / speed / quality / free
   order:                               # 排前面优先，失败自动回退下一个
                                       # 可选 youdao_web / index_api / mymemory / google_web / llm_api / nllb
                                       # index_api = B站 Index-Translate 官方免费 API，无需 key
@@ -36,7 +44,7 @@ translator:
   nllb_device: cpu            # 本地 NLLB 默认 CPU，不占显存
   glossary: []                # 术语表（自定义词典）：每行一条“原文=译文”，如
                               #   - 原神=Genshin Impact
-                              # 只有“大模型 API”后端翻译时会遵守；有道/Google/MyMemory/NLLB 不支持。
+                              # “大模型 API”和 Index-Translate 支持术语表；有道/Google/MyMemory/NLLB 不支持。
                               # 词条原文还会作为识别提示词喂给 whisper（专名更准），留空则完全不影响
   llm_api:
     base_url: https://api.deepseek.com/v1

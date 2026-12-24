@@ -51,6 +51,32 @@ class SileroVad:
         return float(out.reshape(-1)[0])
 
 
+class BackgroundFilter:
+    """用无人声时的频谱估算背景，重叠相加平滑帧边界，延迟一帧。"""
+
+    def __init__(self):
+        self.window = np.sqrt(np.hanning(WINDOW * 2 + 1)[:-1]).astype(np.float32)
+        self.prev = np.zeros(WINDOW, dtype=np.float32)
+        self.tail = self.prev.copy()
+        self.noise = None
+        self.quiet = False
+
+    def process(self, frame, probability):
+        spectrum = np.fft.rfft(np.concatenate((self.prev, frame)) * self.window)
+        power = np.abs(spectrum) ** 2
+        if probability < 0.15 and self.quiet:
+            self.noise = power if self.noise is None else 0.94 * self.noise + 0.06 * power
+        if self.noise is not None:
+            gain = np.clip(1 - self.noise / (power + 1e-9), 0.22, 1)
+            spectrum *= np.sqrt(gain)
+        block = (np.fft.irfft(spectrum) * self.window).astype(np.float32)
+        out = block[:WINDOW] + self.tail
+        self.tail = block[WINDOW:]
+        self.prev = frame
+        self.quiet = probability < 0.15
+        return out
+
+
 class VadSegmenter:
     """把音频帧流切分成语音片段。
 
@@ -70,6 +96,9 @@ class VadSegmenter:
         max_segment_s=12,
         padding_ms=200,
         partial_interval_s=2.5,
+        adaptive=False,
+        denoise=False,
+        idle_save=False,
     ):
         self.vad = SileroVad()
         self.on_segment = on_segment
@@ -77,6 +106,10 @@ class VadSegmenter:
         # on_state(是否正在说话)：状态变化时回调（界面显示"检测到人声/静音"用）
         self.on_state = on_state
         self.threshold = threshold
+        self.adaptive = adaptive
+        self.filter = BackgroundFilter() if denoise else None
+        self.idle_save = idle_save
+        self._prev_prob = 0.0
         self.min_speech_frames = max(1, round(min_speech_ms / self.FRAME_MS))
         self.min_silence_frames = max(1, round(min_silence_ms / self.FRAME_MS))
         self.max_frames = round(max_segment_s * 1000 / self.FRAME_MS)
@@ -86,8 +119,15 @@ class VadSegmenter:
         # 否则后端慢的时候新句子要等更久才出字（首字延迟是硬指标）。
         self._base_partial_frames = max(1, round(partial_interval_s * 1000 / self.FRAME_MS))
         self.partial_frames = self._base_partial_frames
+        self._base_silence = self.min_silence_frames
         self._state_sent = False  # 上一次通知出去的说话状态（去重，避免每帧都回调）
         self.reset()
+
+    def adapt_rate(self, base, chars_per_s, backlog):
+        factor = 1.5 if backlog else (0.8 if chars_per_s >= 8 else 1.15)
+        seconds = min(2, max(0.5, base * factor))
+        self._base_partial_frames = max(1, round(seconds * 1000 / self.FRAME_MS))
+        return seconds
 
     def set_partial_interval(self, seconds):
         """按流水线实测耗时调整快照间隔（识别线程调用；纯 int 赋值，线程安全）。
@@ -104,6 +144,9 @@ class VadSegmenter:
         self._speaking = False
         self._silence_run = 0
         self._last_partial = 0
+        self._voiced = 0
+        self._pauses = 0
+        self.min_silence_frames = self._base_silence
         self._notify_state(False)
 
     def _notify_state(self, speaking):
@@ -120,7 +163,21 @@ class VadSegmenter:
             log.warning("VAD 状态回调失败", exc_info=True)
 
     def feed(self, frame_512):
+        # 数字静音时不运行 ONNX，捕获仍在，恢复声音后即刻检测。
+        if self.idle_save and not self._speaking and self._prev_prob < 0.01 and not np.any(frame_512):
+            return
         prob = self.vad.speech_prob(frame_512)
+        if self.filter is not None:
+            frame_512 = self.filter.process(frame_512, prob)
+            prob, self._prev_prob = self._prev_prob, prob
+        if prob >= self.threshold:
+            self._voiced += 1
+            if self._silence_run >= 3:
+                self._pauses += 1
+            if self.adaptive:
+                # 连续快语缩短句尾等待，句内反复停顿则给说话人更多续接时间。
+                ratio = 1.25 if self._pauses >= 2 else (0.8 if self._voiced >= 25 else 1.0)
+                self.min_silence_frames = max(1, round(self._base_silence * ratio))
         if not self._speaking:
             self._pre_buffer.append(frame_512)
             if len(self._pre_buffer) > self.padding_frames:
@@ -158,7 +215,9 @@ class VadSegmenter:
 
     def _emit(self):
         speech_frames = len(self._buffer) - self._silence_run
-        if speech_frames >= self.min_speech_frames:
+        # 降噪模式还要求真实人声持续数帧，排除瞬时音效加前置缓冲的假阳性。
+        confirmed = self.filter is None or self._voiced >= min(4, self.min_speech_frames)
+        if confirmed and speech_frames >= self.min_speech_frames:
             segment = np.concatenate(self._buffer)
             self.on_segment(segment)
         self.vad.reset()

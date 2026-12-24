@@ -1,8 +1,6 @@
 """有道翻译网页接口（无需 key，国内直连），默认在线后端。"""
 
-import requests
-
-from .base import Translator, TranslationTextError
+from .base import HttpTranslator, TranslationTextError
 
 URL = "https://aidemo.youdao.com/trans"
 
@@ -13,14 +11,14 @@ YOUDAO_LANG = {"zh": "zh-CHS", "en": "en", "ja": "ja", "ko": "ko", "ru": "ru"}
 _TEXT_ERRORS = {"102", "103"}
 
 
-class YoudaoWebTranslator(Translator):
+class YoudaoWebTranslator(HttpTranslator):
     name = "youdao_web"
     # 快照链第一个：单次 0.08 秒、免 key，只要不被限流就该用它
     partial_rank = 0
 
     def __init__(self, timeout=8):
         self.timeout = timeout
-        self._session = requests.Session()
+        super().__init__()
 
     def translate(self, text, src_lang, target="zh"):
         src = YOUDAO_LANG.get(src_lang, "auto") if src_lang else "auto"
@@ -36,6 +34,3 @@ class YoudaoWebTranslator(Translator):
                 raise TranslationTextError(f"有道无法翻译该文本: {data}")
             raise RuntimeError(f"有道返回异常: {data}")
         return "".join(data["translation"]).strip()
-
-    def close(self):
-        self._session.close()

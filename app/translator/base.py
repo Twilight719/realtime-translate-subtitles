@@ -1,5 +1,9 @@
 """翻译后端抽象接口。"""
 
+import threading
+
+import requests
+
 
 class TranslationTextError(Exception):
     """该文本本身无法翻译（如后端不支持的语言/内容），属于文本级错误而非后端故障。
@@ -37,3 +41,24 @@ class Translator:
 
     def close(self):
         pass
+
+
+class HttpTranslator(Translator):
+    """每个工作线程复用自己的连接，避免快照、定稿和 OCR 共享可变会话。"""
+
+    headers = {}
+
+    def __init__(self):
+        self._local = threading.local()
+
+    @property
+    def _session(self):
+        if not hasattr(self._local, "session"):
+            self._local.session = requests.Session()
+            self._local.session.headers.update(self.headers)
+        return self._local.session
+
+    def close(self):
+        if hasattr(self._local, "session"):
+            self._local.session.close()
+            del self._local.session
