@@ -1084,6 +1084,8 @@ def _make_fake_dist(base):
 
 def check_packaging():
     import json
+    from pathlib import Path
+    from test_release import verify_manifest
 
     from app.updater import compute_prune_list
 
@@ -1118,6 +1120,21 @@ def check_packaging():
         if not (os.path.exists(cpu_zip) and os.path.exists(cuda_zip)):
             fail("两个 zip 未生成")
         else:
+            for archive, flavor in ((cpu_zip, "cpu"), (cuda_zip, "cuda")):
+                target = Path(tmp) / flavor
+                with zipfile.ZipFile(archive) as z:
+                    z.extractall(target)
+                root = target / pkg.TOP_DIR
+                verify_manifest(root, "v9.9.9", flavor, "abcdef0")
+                with (root / pkg.FLAVOR_NAME).open("ab") as marker:
+                    marker.write(b" ")
+                try:
+                    verify_manifest(root, "v9.9.9", flavor, "abcdef0")
+                except RuntimeError as exc:
+                    if pkg.FLAVOR_NAME not in str(exc):
+                        raise
+                else:
+                    fail(f"{flavor} 包标记文件变动未被检测到")
             with zipfile.ZipFile(cuda_zip) as z:
                 cuda_names = set(z.namelist())
             with zipfile.ZipFile(cpu_zip) as z:

@@ -7,7 +7,23 @@ import subprocess
 import tempfile
 import zipfile
 
-from package_release import EXE_NAME, TOP_DIR, compute_files, sha256_file
+from package_release import EXE_NAME, FLAVOR_NAME, TOP_DIR, compute_files, sha256_file
+
+
+def verify_manifest(root, tag, flavor, commit):
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    marker = json.loads((root / FLAVOR_NAME).read_text(encoding="utf-8"))
+    expected = dict(flavor=flavor, version=tag.removeprefix("v"), commit=commit)
+    if marker != expected or any(manifest.get(k) != v for k, v in expected.items()):
+        raise RuntimeError(f"{flavor}: wrong version, commit or flavor")
+    # compute_files 特意跳过两份元数据。write_meta 会另加 flavor.json 的哈希。
+    actual = compute_files(root)
+    actual[FLAVOR_NAME] = sha256_file(root / FLAVOR_NAME)
+    files = manifest["files"]
+    diff = sorted(k for k in files.keys() | actual.keys() if files.get(k) != actual.get(k))
+    if diff:
+        raise RuntimeError(f"{flavor}: manifest mismatch: {diff[:10]}")
+    return marker["version"]
 
 
 def check(archive, tag, flavor, commit, model):
@@ -15,16 +31,13 @@ def check(archive, tag, flavor, commit, model):
         with zipfile.ZipFile(archive) as z:
             z.extractall(tmp)
         root = Path(tmp) / TOP_DIR
-        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-        if (manifest["flavor"] != flavor or manifest["version"] != tag.removeprefix("v")
-                or manifest["commit"] != commit or manifest["files"] != compute_files(root)):
-            raise RuntimeError(f"{flavor}: manifest mismatch")
+        version = verify_manifest(root, tag, flavor, commit)
         env = dict(os.environ, QT_QPA_PLATFORM="windows", HF_HUB_OFFLINE="1",
                    RTS_SMOKE_MODEL=str(model or ""))
         for key in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "PYTHONPATH", "PYTHONHOME"):
             env.pop(key, None)
         log = root / "app.log"
-        expected = f"SMOKE_OK {manifest['version']} {flavor} windows inference={bool(model)}"
+        expected = f"SMOKE_OK {version} {flavor} windows inference={bool(model)}"
         # 冷启动和再次启动都必须返回成功，且日志须确认设置窗口已渲染。
         for attempt in (1, 2):
             result = subprocess.run([str(root / EXE_NAME), "--smoke-test"], cwd=root, env=env,
